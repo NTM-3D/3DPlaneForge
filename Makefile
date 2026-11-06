@@ -1,10 +1,10 @@
 VERSION := $(shell sed -n 's/^\#define PF_VER_MAJOR *//p' src/version.h).$(shell sed -n 's/^\#define PF_VER_MINOR *//p' src/version.h)
 
 ifeq ($(OS),Windows_NT)
-  BIN   := PlaneForge_v$(VERSION).exe
+  BIN   := 3DPlaneForge_v$(VERSION).exe
   RCOBJ := src/version_rc.o
 else
-  BIN   := planeforge
+  BIN   := 3dplaneforge
   RCOBJ :=
 endif
 
@@ -27,6 +27,6 @@ src/version_rc.o: src/version.rc src/version.h
 	windres src/version.rc -O coff -o $@
 
 clean:
-	-$(RM) $(OBJS) $(RCOBJ) $(BIN) planeforge.exe planeforge
+	-$(RM) $(OBJS) $(RCOBJ) $(BIN) 3dplaneforge.exe 3dplaneforge
 
 .PHONY: all clean

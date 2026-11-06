@@ -6,7 +6,7 @@
  * segment list holds one entry for every run of frames that share a depth.
  *
  *   {
- *     "format": "planeforge-planes",
+ *     "format": "3dplaneforge-planes",
  *     "version": 1,
  *     "frame_rate": 4,
  *     "drop_frame": false,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""PlaneForge test suite.
+"""3DPlaneForge test suite.
 
-Runs every scenario PlaneForge supports against one input file and checks the
+Runs every scenario 3DPlaneForge supports against one input file and checks the
 result of each one.  The kind of input is detected from the file itself:
 
   * an MVC stream that already carries 3D-plane offset-metadata, and
@@ -29,11 +29,11 @@ OFS_HEADER = 41          # fixed header, the frame count follows it
 OFS_DATA = 49            # first depth byte
 MAX_PLANES = 32
 
-TOOL_PATTERNS = ("PlaneForge_*.exe", "PlaneForge.exe", "planeforge")
+TOOL_PATTERNS = ("3DPlaneForge_*.exe", "3DPlaneForge.exe", "3dplaneforge")
 
 
 def find_tool():
-    """The newest PlaneForge binary next to the script or in the working folder."""
+    """The newest 3DPlaneForge binary next to the script or in the working folder."""
     for folder in dict.fromkeys((os.path.dirname(os.path.abspath(__file__)), os.getcwd())):
         for pattern in TOOL_PATTERNS:
             found = [f for f in glob.glob(os.path.join(folder, pattern)) if os.path.isfile(f)]
@@ -105,7 +105,7 @@ def read_plane_json(path):
     """Parse a plane JSON file into a dictionary."""
     with open(path, "r", encoding="utf-8-sig") as f:
         doc = json.load(f)
-    if doc.get("format") != "planeforge-planes":
+    if doc.get("format") != "3dplaneforge-planes":
         raise Fail("%s is not a plane JSON file." % os.path.basename(path))
     planes = {}
     for key, plane in doc.get("planes_details", {}).items():
@@ -150,7 +150,7 @@ def segments_of(depths):
 def plane_json_doc(plane_id, depths, frame_rate=1, drop_frame=False):
     """Build a plane JSON document that holds a single plane."""
     return {
-        "format": "planeforge-planes",
+        "format": "3dplaneforge-planes",
         "version": 1,
         "frame_rate": frame_rate,
         "drop_frame": drop_frame,
@@ -1021,9 +1021,9 @@ def confirm(needed, free, copies, cleanup, force):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Run the PlaneForge test suite against one input file.")
+        description="Run the 3DPlaneForge test suite against one input file.")
     ap.add_argument("input", help="The MVC stream to test")
-    ap.add_argument("--exe", help="Path of the PlaneForge binary")
+    ap.add_argument("--exe", help="Path of the 3DPlaneForge binary")
     ap.add_argument("--results", help="Folder for the test outputs "
                                       "(default: <input>_test-outputs next to the input)")
     ap.add_argument("--cleanup", action="store_true",
@@ -1040,7 +1040,7 @@ def main():
     if not exe:
         exe = find_tool()
     if not exe or not os.path.isfile(exe):
-        print("PlaneForge binary not found; build it or pass --exe.", file=sys.stderr)
+        print("3DPlaneForge binary not found; build it or pass --exe.", file=sys.stderr)
         return 2
 
     if not os.path.isfile(args.input):
@@ -1053,7 +1053,7 @@ def main():
 
     suite = Suite(exe, args.input, results, cleanup=args.cleanup)
 
-    print("PlaneForge test suite")
+    print("3DPlaneForge test suite")
     print("  Tool    : %s" % exe)
     print("  Input   : %s" % suite.input)
     print("  Results : %s" % suite.results)
@@ -1096,7 +1096,7 @@ def main():
         with open(os.path.join(os.path.dirname(suite.input), os.path.splitext(os.path.basename(suite.input))[0] + "_report.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
 
-    lines = ["PlaneForge test suite", "=" * 70,
+    lines = ["3DPlaneForge test suite", "=" * 70,
              "Input    : %s" % suite.input,
              "Kind     : %s" % suite.kind,
              "Base view: %s" % (suite.base_view or "-"),

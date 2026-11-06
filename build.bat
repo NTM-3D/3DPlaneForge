@@ -19,18 +19,18 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo Building PlaneForge v%VER% with "%CC%" ...
+echo Building 3DPlaneForge v%VER% with "%CC%" ...
 "%RC%" src\version.rc -O coff -o src\version_rc.o
 if errorlevel 1 (
     echo Resource build failed.
     exit /b 1
 )
-"%CC%" -O2 -std=c11 -Wall -Wextra -o PlaneForge_v%VER%.exe ^
+"%CC%" -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v%VER%.exe ^
     src\annexb.c src\ofmd.c src\ofs.c src\mvc.c src\progress.c src\jval.c ^
     src\pjson.c src\main.c src\version_rc.o
 if errorlevel 1 (
     echo Build failed.
     exit /b 1
 )
-echo Built: PlaneForge_v%VER%.exe
+echo Built: 3DPlaneForge_v%VER%.exe
 endlocal

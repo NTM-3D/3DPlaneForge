@@ -1,11 +1,11 @@
 /*
- * PlaneForge - 3D-plane (offset-metadata) toolkit for MVC streams.
+ * 3DPlaneForge - 3D-plane (offset-metadata) toolkit for MVC streams.
  *
  * Reads, analyses, edits and creates OFMD offset-metadata inside raw MVC
  * streams and interchanges it with OFS 3D-Plane files.
  */
-#ifndef PLANEFORGE_PF_H
-#define PLANEFORGE_PF_H
+#ifndef PF_3DPLANEFORGE_H
+#define PF_3DPLANEFORGE_H
 
 #include <stdio.h>
 #include <stdint.h>
@@ -13,7 +13,7 @@
 
 #include "version.h"
 
-#define PF_NAME    "PlaneForge"
+#define PF_NAME    "3DPlaneForge"
 
 /* NAL unit types (H.264 / MVC) */
 #define NAL_SLICE  1
@@ -34,7 +34,7 @@
 #define OFS_SIGNATURE { 0x89,'O','F','S',0x0d,0x0a,0x1a,0x0a }
 
 /* JSON plane interchange ----------------------------------------------- */
-#define PJSON_FORMAT  "planeforge-planes"
+#define PJSON_FORMAT  "3dplaneforge-planes"
 #define PJSON_VERSION 1
 
 /* ── error helpers ─────────────────────────────────────────────────── */
@@ -287,4 +287,4 @@ int cmd_import_json(const char *in_path, const char *out_path,
 int cmd_ofs_to_json(const char *from_ofs, const char *out_path, int force);
 int cmd_json_to_ofs(const char *from_json, const char *out_path, int force);
 
-#endif /* PLANEFORGE_PF_H */
+#endif /* PF_3DPLANEFORGE_H */

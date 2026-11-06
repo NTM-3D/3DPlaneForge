@@ -1,6 +1,6 @@
-# PlaneForge
+# 3DPlaneForge
 
-PlaneForge reads, analyses and writes 3D-plane offset-metadata (`OFMD`) in raw MVC streams extracted from 3D Blu-rays, and interchanges that metadata with OFS 3D-Plane files and with plane JSON files.
+3DPlaneForge reads, analyses and writes 3D-plane offset-metadata (`OFMD`) in raw MVC streams extracted from 3D Blu-rays, and interchanges that metadata with OFS 3D-Plane files and with plane JSON files.
 
 ## Building
 
@@ -20,19 +20,19 @@ or manually:
 
 ```
 windres src/version.rc -O coff -o src/version_rc.o
-gcc -O2 -std=c11 -Wall -Wextra -o PlaneForge_v0.2.exe \
+gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.2.exe \
     src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c \
     src/pjson.c src/main.c src/version_rc.o
 ```
 
-On Windows the result is `PlaneForge_v0.2.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `planeforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
+On Windows the result is `3DPlaneForge_v0.2.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
 
 The version is set only in `src/version.h`; the program, the Windows resource, the exe name and both build scripts read it from there.
 
 ## Usage
 
 ```
-planeforge [options] <input> [output]
+3dplaneforge [options] <input> [output]
 ```
 
 Run with no arguments to print the built-in help.
@@ -64,9 +64,9 @@ These patch an existing stream in place when it already contains OFMD, or insert
 Depth `0` marks an empty plane and is not a valid 3D-plane depth. Using it is reported as an error; with `-force` the affected frames are written as depth `+1` instead. The same rule applies to `-min-depth`/`-max-depth` and to the depths of a batch job.
 
 ```
-planeforge in.mvc out.mvc -plane 0 -depth 5 -base-view base.avc
-planeforge in.mvc out.mvc -plane 2 -min-depth -30 -max-depth 30 -interval 24
-planeforge in.mvc out.mvc -batch-job job.json
+3dplaneforge in.mvc out.mvc -plane 0 -depth 5 -base-view base.avc
+3dplaneforge in.mvc out.mvc -plane 2 -min-depth -30 -max-depth 30 -interval 24
+3dplaneforge in.mvc out.mvc -batch-job job.json
 ```
 
 Batch job format:
@@ -93,10 +93,10 @@ Both formats are written with the same options; only the destination differs.
 Planes without depth data are left out of the export.
 
 ```
-planeforge in.mvc -export-ofs planes/ -fps 4 -dropframe
-planeforge in.mvc -export-ofs planes/ -plane 4
-planeforge in.mvc -export-json planes.json
-planeforge in.mvc -export-json planes/
+3dplaneforge in.mvc -export-ofs planes/ -fps 4 -dropframe
+3dplaneforge in.mvc -export-ofs planes/ -plane 4
+3dplaneforge in.mvc -export-json planes.json
+3dplaneforge in.mvc -export-json planes/
 ```
 
 ### Import
@@ -117,11 +117,11 @@ The depth-0 rule of the writing options applies to imported planes as well: a pl
 The import `-plane` value accepts a single index (`5`), an inclusive range (`0-3`), a comma-separated list (`0,2,7`), or a combination (`0-3,7`). With no `-plane`, each file keeps the plane id from its GUID; with one target, files are assigned sequentially from that plane; with several targets, the count must equal the number of loaded files and they are assigned in order.
 
 ```
-planeforge in.mvc out.mvc -from-ofs planes/
-planeforge in.mvc out.mvc -from-ofs 3D-Plane-00.ofs -plane 12
-planeforge in.mvc out.mvc -from-ofs planes/ -plane 0-10
-planeforge in.mvc out.mvc -from-json planes.json
-planeforge in.mvc out.mvc -from-json planes/ -plane 0-10
+3dplaneforge in.mvc out.mvc -from-ofs planes/
+3dplaneforge in.mvc out.mvc -from-ofs 3D-Plane-00.ofs -plane 12
+3dplaneforge in.mvc out.mvc -from-ofs planes/ -plane 0-10
+3dplaneforge in.mvc out.mvc -from-json planes.json
+3dplaneforge in.mvc out.mvc -from-json planes/ -plane 0-10
 ```
 
 ### Conversion
@@ -134,8 +134,8 @@ Both formats are converted into each other, with the input path as the source an
 | `-json-to-ofs` | convert the input plane JSON to an OFS file or directory |
 
 ```
-planeforge planes/ -ofs-to-json planes.json
-planeforge planes.json -json-to-ofs planes/
+3dplaneforge planes/ -ofs-to-json planes.json
+3dplaneforge planes.json -json-to-ofs planes/
 ```
 
 The conversion is lossless: the OFS and the JSON form of a plane hold the same data.
@@ -146,7 +146,7 @@ Plane JSON holds the same information as an OFS file, with the per-frame depths 
 
 ```json
 {
-  "format": "planeforge-planes",
+  "format": "3dplaneforge-planes",
   "version": 1,
   "frame_rate": 4,
   "drop_frame": false,
@@ -198,7 +198,7 @@ Before it starts, the suite shows the disk space it needs and asks for confirmat
 
 | Argument | Description |
 | --- | --- |
-| `--exe PATH` | binary to test (default: the newest `PlaneForge_*.exe` or `planeforge` next to the script) |
+| `--exe PATH` | binary to test (default: the newest `3DPlaneForge_*.exe` or `3dplaneforge` next to the script) |
 | `--results DIR` | folder for the test outputs (default: `<input>_test-outputs` next to the input) |
 | `--cleanup` | delete test outputs as the run proceeds, to save disk space |
 | `--fast` | skip scenarios that write a full copy of the stream |
@@ -209,7 +209,7 @@ Before it starts, the suite shows the disk space it needs and asks for confirmat
 
 A plane is written only when its frame count matches the MVC stream.
 
-* Without `-override-depth`, a mismatch is reported and PlaneForge exits with an error.
+* Without `-override-depth`, a mismatch is reported and 3DPlaneForge exits with an error.
 * With `-override-depth D`:
   * MVC longer than the plane data: the plane depth data is written first and the remaining frames are filled with depth `D`.
   * MVC shorter than the plane data: every frame of the plane is written as depth `D`.

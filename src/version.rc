@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "NTM-3D"
-            VALUE "FileDescription",  "PlaneForge"
+            VALUE "FileDescription",  "3DPlaneForge"
             VALUE "FileVersion",      PF_VERSION_FULL
-            VALUE "InternalName",     "planeforge"
+            VALUE "InternalName",     "3dplaneforge"
             VALUE "OriginalFilename", PF_EXE_NAME
-            VALUE "ProductName",      "PlaneForge"
+            VALUE "ProductName",      "3DPlaneForge"
             VALUE "ProductVersion",   PF_VERSION
             VALUE "LegalCopyright",   "NTM-3D"
             VALUE "Author",           "NTM-3D"

@@ -1,4 +1,4 @@
-/* PlaneForge command line interface. */
+/* 3DPlaneForge command line interface. */
 #include "pf.h"
 
 #include <stdlib.h>
@@ -38,7 +38,7 @@ static const char *USAGE =
 PF_NAME " v" PF_VERSION "\n"
 "NTM-3D\n"
 "\n"
-"usage: planeforge [options] <input> [output]\n"
+"usage: 3dplaneforge [options] <input> [output]\n"
 "\n"
 "Read, analyse and write fixed-depth or sweeping 3D-planes (offset-metadata)\n"
 "inside raw MVC streams, and exchange that metadata with OFS 3D-Plane files\n"
