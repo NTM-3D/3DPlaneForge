@@ -1,6 +1,7 @@
 /* Progress reporting helpers (written to stderr). */
 #include "pf.h"
 
+#include <limits.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -65,6 +66,15 @@ static void human(long long bytes, char *out, size_t n)
     snprintf(out, n, "%.1f %s", v, u[i]);
 }
 
+static void progress_line(PfProgress *p, const char *line)
+{
+    size_t len = strlen(line);
+    fprintf(stderr, "\r%s", line);
+    for (size_t i = len; i < p->line_width; i++)
+        fputc(' ', stderr);
+    p->line_width = len;
+}
+
 void pf_progress_start(PfProgress *p, const char *label, long long total)
 {
     memset(p, 0, sizeof(*p));
@@ -74,7 +84,8 @@ void pf_progress_start(PfProgress *p, const char *label, long long total)
         return;
     p->active = 1;
     p->start_ms = p->last_ms = now_ms();
-    fprintf(stderr, "%s: 0%%", label);
+    int written = fprintf(stderr, "%s: 0%%", label);
+    p->line_width = written > 0 ? (size_t)written : 0;
     fflush(stderr);
 }
 
@@ -89,8 +100,8 @@ void pf_progress_tick(PfProgress *p, long long done)
 
     if (done > p->total) done = p->total;
     if (done < 0) done = 0;
-    int pct = (int)(done * 100 / p->total);
-    if (pct > 100) pct = 100;
+    int pct = (int)((double)done * 100.0 / (double)p->total);
+    if (pct >= 100 && done < p->total) pct = 99;
 
     const int barw = 24;
     char bar[32];
@@ -102,10 +113,14 @@ void pf_progress_tick(PfProgress *p, long long done)
     human(done, cur, sizeof(cur));
     human(p->total, tot, sizeof(tot));
     double dt = (t - p->start_ms) / 1000.0;
-    human((long long)(dt > 0.0 ? (double)done / dt : 0.0), rate, sizeof(rate));
+    double bytes_per_second = dt > 0.0 ? (double)done / dt : 0.0;
+    human(bytes_per_second >= (double)LLONG_MAX ? LLONG_MAX :
+          (long long)bytes_per_second, rate, sizeof(rate));
 
-    fprintf(stderr, "\r%s: %3d%% [%s] %s / %s  %s/s   ",
-            p->label, pct, bar, cur, tot, rate);
+    char line[256];
+    snprintf(line, sizeof(line), "%s: %3d%% [%s] %s / %s  %s/s",
+             p->label, pct, bar, cur, tot, rate);
+    progress_line(p, line);
     fflush(stderr);
 }
 
@@ -117,8 +132,11 @@ void pf_progress_end(PfProgress *p)
     double dt = (t - p->start_ms) / 1000.0;
     char tot[32];
     human(p->total, tot, sizeof(tot));
-    fprintf(stderr, "\r%s: 100%% [########################] %s in %.1fs\n",
-            p->label, tot, dt);
+    char line[256];
+    snprintf(line, sizeof(line), "%s: 100%% [########################] %s in %.1fs",
+             p->label, tot, dt);
+    progress_line(p, line);
+    fputc('\n', stderr);
     fflush(stderr);
     p->active = 0;
 }

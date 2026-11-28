@@ -1,7 +1,7 @@
 /* The only place the version is set; the code, the Windows resource and the
    build scripts all read it from here. */
 #define PF_VER_MAJOR 0
-#define PF_VER_MINOR 2
+#define PF_VER_MINOR 3
 #define PF_VER_PATCH 0
 
 #define PF_STR_(x) #x

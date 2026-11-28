@@ -1,5 +1,7 @@
 /* 3DPlaneForge command line interface. */
 #include "pf.h"
+#include "pfio.h"
+#include "isofs.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -19,11 +21,16 @@ typedef struct {
     const char *from_ofs;
     const char *export_json;
     const char *from_json;
+    const char *playlist;
+    const char *sub_plane[64];
+    int         nsub_plane;
+    const char *set_default_sub;
     int ofs_to_json;
     int json_to_ofs;
     const char *plane_spec;
 
     int analyze, dump_sei, show_empty, force, dropframe, help, version, quiet;
+    int list_subs, list_playlists, debug, io_stats, dry_run, undo, json_output;
 
     int have_plane,   plane, plane_is_list;
     int have_depth,   depth;
@@ -35,23 +42,28 @@ typedef struct {
 } Options;
 
 static const char *USAGE =
-PF_NAME " v" PF_VERSION "\n"
-"NTM-3D\n"
-"\n"
 "usage: 3dplaneforge [options] <input> [output]\n"
 "\n"
-"Read, analyse and write fixed-depth or sweeping 3D-planes (offset-metadata)\n"
-"inside raw MVC streams, and exchange that metadata with OFS 3D-Plane files\n"
-"or with plane JSON files.  The same options serve both formats.\n"
+"Inspect 3D Blu-ray images and video streams, adjust subtitle depth,\n"
+"and import or export 3D-plane settings.\n"
 "\n"
 "analysis:\n"
-"  -analyze                 print an OFMD report (JSON)\n"
-"  -dump-sei                dump the first OFMD SEI NAL\n"
-"  -report FILE             write the analysis report to FILE\n"
+"  -analyze                 show 3D planes and their depth settings\n"
+"  -json                    print machine-readable JSON for analysis or raw edits\n"
+"  -dump-sei                show detailed 3D metadata for troubleshooting\n"
+"  -list-subs               list subtitle tracks and their 3D planes\n"
+"  -list-playlists          list every playlist with runtime and title notes\n"
+"  -report FILE             write the analysis report as JSON to FILE\n"
 "  -show-empty              include empty planes in the report\n"
+"  -playlist ID[,ID...]|all select playlist(s) (default: probable 3D playlist)\n"
+"  -set-sub-plane TRACK=PLANE reassign a PG subtitle track (repeatable)\n"
+"  -set-default-sub TRACK[=all|=forced]\n"
+"                           mark a subtitle track as default in the playlist\n"
+"  -debug                   show detailed diagnostics\n"
+"  -undo                    restore an image from its .pf-undo journal\n"
 "\n"
 "writing:\n"
-"  -base-view FILE          base-view AVC stream (needed if input has no OFMD)\n"
+"  -base-view FILE          base video (needed to add planes to a raw stream)\n"
 "  -plane N                 plane index 0..31\n"
 "  -depth N                 fixed depth -127..127 (0 is not valid)\n"
 "  -min-depth N             sweep minimum depth -127..127 (0 is not valid)\n"
@@ -69,8 +81,9 @@ PF_NAME " v" PF_VERSION "\n"
 "  -dropframe               mark exported planes as drop-frame (fps 4 only)\n"
 "\n"
 "import:\n"
-"  -from-ofs PATH           import OFS file or directory into the MVC output\n"
-"  -from-json PATH          import plane JSON into the MVC output\n"
+"  -from-ofs PATH           import OFS file or directory into the output stream\n"
+"                           or ISO image\n"
+"  -from-json PATH          import plane JSON into the output stream or ISO\n"
 "  -plane N|A-B|A,B,...     with import, choose the target plane(s)\n"
 "  -override-depth N        depth -127..127 used to resolve frame mismatches\n"
 "\n"
@@ -79,6 +92,8 @@ PF_NAME " v" PF_VERSION "\n"
 "  -json-to-ofs             convert the input plane JSON to OFS file or directory\n"
 "\n"
 "misc:\n"
+"  -io-stats                print image I/O counters to stderr\n"
+"  -dry-run                 validate without writing\n"
 "  -quiet                   suppress progress output\n"
 "  -h, -help                show this help\n"
 "  -V, -version             show version\n";
@@ -138,8 +153,9 @@ static int parse_plane_spec(const char *spec, int *out, int max)
             s = end;
         }
         if (a > b) { long t = a; a = b; b = t; }
-        if (a < 0 || b >= MAX_PLANES)
-            pf_fatal("plane %ld is out of range 0..%d", a < 0 ? a : b, MAX_PLANES - 1);
+        if (a < 0 || b >= MAX_PLANE_COUNT)
+            pf_fatal("plane %ld is out of range 0..%d", a < 0 ? a : b,
+                     MAX_PLANE_COUNT - 1);
         for (long v = a; v <= b; v++) {
             if (n >= max)
                 pf_fatal("plane list has more than %d entries", max);
@@ -238,7 +254,7 @@ static int cmd_analyze(const Options *o)
     ScanResult sr;
     pf_scan(o->input, &sr);
 
-    if (sr.ofmd_messages > 0) {
+    if (o->report || o->json_output) {
         FILE *out = stdout;
         if (o->report) {
             out = fopen(o->report, "w");
@@ -271,19 +287,41 @@ static int cmd_analyze(const Options *o)
             fprintf(out, "    }");
         }
         if (!first) fprintf(out, "\n  ");
-        fprintf(out, "}\n}\n");
+        fprintf(out, "}");
+        if (!sr.ofmd_messages) {
+            fputs(",\n  \"nal_counts\": {", out);
+            int first_count = 1;
+            for (int nt = 0; nt < 32; nt++) {
+                if (!sr.nal_counts[nt])
+                    continue;
+                fprintf(out, "%s\"%d\": %lld", first_count ? "" : ", ",
+                        nt, sr.nal_counts[nt]);
+                first_count = 0;
+            }
+            fputc('}', out);
+        }
+        fprintf(out, "\n}\n");
         if (o->report) {
             fclose(out);
             printf("Wrote %s\n", o->report);
         }
     } else {
-        printf("No OFMD blocks found.  %lld NAL units total.\n", sr.nal_total);
-        for (int nt = 0; nt < 32; nt++) {
-            if (sr.nal_counts[nt] == 0) continue;
-            printf("  type %2d (%20s): %lld\n",
-                   nt, nal_name(nt), sr.nal_counts[nt]);
+        printf("File: %s\n", o->input);
+        pf_print_plane_summary(stdout, &sr, o->show_empty);
+        if (o->debug && sr.ofmd_messages) {
+            printf("Details: %lld OFMD message(s), %d plane slots\n",
+                   sr.ofmd_messages, sr.planes);
         }
-        printf("\nTo insert new offset-metadata, re-run with -base-view <base.avc>\n");
+        if (!sr.ofmd_messages) {
+            puts("To add 3D planes, provide the base video with -base-view.");
+            if (o->debug) {
+                printf("\nVideo units: %lld\n", sr.nal_total);
+                for (int nt = 0; nt < 32; nt++)
+                    if (sr.nal_counts[nt])
+                        printf("  type %2d (%s): %lld\n",
+                               nt, nal_name(nt), sr.nal_counts[nt]);
+            }
+        }
     }
     scan_result_free(&sr);
     return 0;
@@ -296,8 +334,8 @@ static int cmd_set(const Options *o)
 {
     if (o->plane_is_list)
         pf_fatal("-plane must be a single index for -depth");
-    if (o->plane < 0 || o->plane >= MAX_PLANES)
-        pf_fatal("plane must be 0..%d", MAX_PLANES - 1);
+    if (o->plane < 0 || o->plane >= MAX_PLANE_COUNT)
+        pf_fatal("plane must be 0..%d", MAX_PLANE_COUNT - 1);
     if (o->depth < -MAX_OFFSET || o->depth > MAX_OFFSET)
         pf_fatal("depth must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
     int depth = pf_depth_value(o->depth, o->force, "-depth");
@@ -313,6 +351,14 @@ static int cmd_set(const Options *o)
     pf_write_stream(o->input, o->output, sources, &st, o->base_view);
     src_free(sources[o->plane]);
 
+    if (!o->json_output) {
+        printf("Saved: %s\nPlane %d: depth %d\n", o->output, o->plane, depth);
+        if (o->debug)
+            printf("Details: %lld OFMD message(s) modified, %lld GOP(s) injected, "
+                   "%lld plane(s) created\n", st.messages_modified,
+                   st.injected_gops, st.planes_created);
+        return 0;
+    }
     printf("{\n");
     printf("  \"output\": ");
     jstr(stdout, o->output);
@@ -330,8 +376,8 @@ static int cmd_sweep(const Options *o)
 {
     if (o->plane_is_list)
         pf_fatal("-plane must be a single index for a sweep");
-    if (o->plane < 0 || o->plane >= MAX_PLANES)
-        pf_fatal("plane must be 0..%d", MAX_PLANES - 1);
+    if (o->plane < 0 || o->plane >= MAX_PLANE_COUNT)
+        pf_fatal("plane must be 0..%d", MAX_PLANE_COUNT - 1);
     if (o->min_depth < -MAX_OFFSET || o->min_depth > MAX_OFFSET ||
         o->max_depth < -MAX_OFFSET || o->max_depth > MAX_OFFSET)
         pf_fatal("depths must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
@@ -352,7 +398,7 @@ static int cmd_sweep(const Options *o)
     } else {
         if (!o->base_view) {
             scan_result_free(&sr);
-            pf_fatal("no OFMD in input; supply -base-view");
+            pf_fatal("no 3D planes found; provide the base video with -base-view");
         }
         tf = pf_base_view_frames(o->base_view);
     }
@@ -367,6 +413,15 @@ static int cmd_sweep(const Options *o)
     src_free(sources[o->plane]);
     scan_result_free(&sr);
 
+    if (!o->json_output) {
+        printf("Saved: %s\nPlane %d: depth %d to %d, changing every %d frame(s)\n",
+               o->output, o->plane, min_depth, max_depth, o->interval);
+        if (o->debug)
+            printf("Details: %lld frames, %lld OFMD message(s) modified, "
+                   "%lld GOP(s) injected, %lld plane(s) created\n",
+                   tf, st.messages_modified, st.injected_gops, st.planes_created);
+        return 0;
+    }
     printf("{\n");
     printf("  \"output\": ");
     jstr(stdout, o->output);
@@ -413,8 +468,8 @@ static int parse_batch(const char *path, BatchEnt *ents, int *out_n, int force)
         pf_fatal("batch job error: top-level must be an array");
     if (root->an == 0)
         pf_fatal("batch job error: need >= 1 entry");
-    if (root->an > MAX_PLANES)
-        pf_fatal("batch job error: max %d entries", MAX_PLANES);
+    if (root->an > MAX_PLANE_COUNT)
+        pf_fatal("batch job error: max %d entries", MAX_PLANE_COUNT);
 
     int seen[MAX_PLANES];
     memset(seen, 0, sizeof(seen));
@@ -436,7 +491,7 @@ static int parse_batch(const char *path, BatchEnt *ents, int *out_n, int force)
             Jv *pl = jget(e, "plane"), *dp = jget(e, "depth");
             if (!pl || pl->t != JV_NUM) pf_fatal("batch job error: entry %d bad 'plane'", i + 1);
             if (!dp || dp->t != JV_NUM) pf_fatal("batch job error: entry %d bad 'depth'", i + 1);
-            if (pl->num < 0 || pl->num >= MAX_PLANES) pf_fatal("batch job error: entry %d plane out of range", i + 1);
+            if (pl->num < 0 || pl->num >= MAX_PLANE_COUNT) pf_fatal("batch job error: entry %d plane out of range", i + 1);
             if (dp->num < -MAX_OFFSET || dp->num > MAX_OFFSET) pf_fatal("batch job error: entry %d depth out of range", i + 1);
             be->mode = 0;
             be->plane = (int)pl->num;
@@ -450,7 +505,7 @@ static int parse_batch(const char *path, BatchEnt *ents, int *out_n, int force)
             if (!mn || mn->t != JV_NUM) pf_fatal("batch job error: entry %d bad 'min-depth'", i + 1);
             if (!mx || mx->t != JV_NUM) pf_fatal("batch job error: entry %d bad 'max-depth'", i + 1);
             if (!iv || iv->t != JV_NUM) pf_fatal("batch job error: entry %d bad 'interval'", i + 1);
-            if (pl->num < 0 || pl->num >= MAX_PLANES) pf_fatal("batch job error: entry %d plane out of range", i + 1);
+            if (pl->num < 0 || pl->num >= MAX_PLANE_COUNT) pf_fatal("batch job error: entry %d plane out of range", i + 1);
             if (mn->num < -MAX_OFFSET || mn->num > MAX_OFFSET ||
                 mx->num < -MAX_OFFSET || mx->num > MAX_OFFSET)
                 pf_fatal("batch job error: entry %d depth out of range", i + 1);
@@ -489,7 +544,7 @@ static int cmd_batch(const Options *o)
     pf_scan(o->input, &sr);
     if (sr.ofmd_messages == 0 && !o->base_view) {
         scan_result_free(&sr);
-        pf_fatal("no OFMD in input; supply -base-view");
+        pf_fatal("no 3D planes found; provide the base video with -base-view");
     }
 
     PlaneSource *sources[MAX_PLANES];
@@ -515,6 +570,17 @@ static int cmd_batch(const Options *o)
         for (int k = i + 1; k < n; k++)
             if (planes[k] < planes[i]) { int t = planes[i]; planes[i] = planes[k]; planes[k] = t; }
 
+    if (!o->json_output) {
+        printf("Saved: %s\nUpdated %d plane(s): ", o->output, n);
+        for (int i = 0; i < n; i++)
+            printf("%s%d", i ? ", " : "", planes[i]);
+        putchar('\n');
+        if (o->debug)
+            printf("Details: %lld OFMD message(s) modified, %lld GOP(s) injected, "
+                   "%lld plane(s) created\n", st.messages_modified,
+                   st.injected_gops, st.planes_created);
+        return 0;
+    }
     printf("{\n");
     printf("  \"output\": ");
     jstr(stdout, o->output);
@@ -543,15 +609,37 @@ static int takes_value(const char *name)
     static const char *with_val[] = {
         "report", "base-view", "batch-job", "plane", "depth",
         "min-depth", "max-depth", "interval", "export-ofs", "fps",
-        "from-ofs", "override-depth", "export-json", "from-json", NULL
+        "from-ofs", "override-depth", "export-json", "from-json",
+        "playlist", "set-sub-plane", "set-default-sub", NULL
     };
     for (int i = 0; with_val[i]; i++)
         if (strcmp(name, with_val[i]) == 0) return 1;
     return 0;
 }
 
+static int json_requested(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (arg[0] != '-' || !arg[1])
+            continue;
+        while (*arg == '-') arg++;
+        const char *eq = strchr(arg, '=');
+        size_t len = eq ? (size_t)(eq - arg) : strlen(arg);
+        if (len == 4 && strncmp(arg, "json", 4) == 0)
+            return 1;
+        if (!eq && takes_value(arg) && i + 1 < argc)
+            i++;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (!json_requested(argc, argv)) {
+        printf(PF_NAME " v" PF_VERSION "\nNTM-3D\n\n");
+        fflush(stdout);
+    }
     if (argc < 2) {
         fputs(USAGE, stdout);
         return 0;
@@ -592,14 +680,29 @@ int main(int argc, char **argv)
             }
 
             if (strcmp(name, "analyze") == 0)          o.analyze = 1;
+            else if (strcmp(name, "json") == 0)        o.json_output = 1;
             else if (strcmp(name, "dump-sei") == 0)    o.dump_sei = 1;
+            else if (strcmp(name, "list-subs") == 0)   o.list_subs = 1;
+            else if (strcmp(name, "list-playlists") == 0) o.list_playlists = 1;
+            else if (strcmp(name, "debug") == 0)       o.debug = 1;
             else if (strcmp(name, "show-empty") == 0)  o.show_empty = 1;
+            else if (strcmp(name, "io-stats") == 0)    o.io_stats = 1;
+            else if (strcmp(name, "dry-run") == 0)     o.dry_run = 1;
+            else if (strcmp(name, "undo") == 0)        o.undo = 1;
             else if (strcmp(name, "force") == 0)       o.force = 1;
             else if (strcmp(name, "dropframe") == 0)   o.dropframe = 1;
             else if (strcmp(name, "quiet") == 0)       o.quiet = 1;
             else if (strcmp(name, "h") == 0 || strcmp(name, "help") == 0)     o.help = 1;
             else if (strcmp(name, "V") == 0 || strcmp(name, "version") == 0)  o.version = 1;
             else if (strcmp(name, "report") == 0)      o.report = val;
+            else if (strcmp(name, "playlist") == 0)    o.playlist = val;
+            else if (strcmp(name, "set-sub-plane") == 0) {
+                if (o.nsub_plane >= (int)(sizeof(o.sub_plane) / sizeof(o.sub_plane[0])))
+                    pf_fatal("too many -set-sub-plane options");
+                o.sub_plane[o.nsub_plane++] = val;
+            }
+            else if (strcmp(name, "set-default-sub") == 0)
+                o.set_default_sub = val;
             else if (strcmp(name, "base-view") == 0)   o.base_view = val;
             else if (strcmp(name, "batch-job") == 0)   o.batch_job = val;
             else if (strcmp(name, "export-ofs") == 0)  o.export_ofs = val;
@@ -626,9 +729,11 @@ int main(int argc, char **argv)
         }
     }
 
-    pf_quiet = o.quiet;
+    pf_quiet = o.quiet || o.json_output;
 
-    if (o.version) { printf("%s v%s\n", PF_NAME, PF_VERSION); return 0; }
+    if (o.json_output && (o.version || o.help))
+        pf_fatal("-json is available for analysis and raw video depth edits");
+    if (o.version) return 0;
     if (o.help)    { fputs(USAGE, stdout); return 0; }
 
     if (npos >= 1) o.input  = pos[0];
@@ -636,6 +741,194 @@ int main(int argc, char **argv)
 
     if (!o.input)
         pf_fatal("no input file given (try -help)");
+
+    if (o.json_output && o.report)
+        pf_fatal("-json cannot be combined with -report; use either console JSON or a report file");
+    if (o.json_output &&
+        (o.dump_sei || o.list_subs || o.list_playlists || o.undo ||
+         o.export_ofs || o.export_json || o.from_ofs || o.from_json ||
+         o.ofs_to_json || o.json_to_ofs ||
+         (pf_path_has_ext(o.input, ".iso") && !o.analyze) ||
+         (!o.analyze && !o.have_depth && !o.have_min && !o.have_max &&
+          !o.have_interval && !o.batch_job)))
+        pf_fatal("-json is available for analysis and raw video depth edits");
+
+    if (o.undo) {
+        if (!pf_path_has_ext(o.input, ".iso"))
+            pf_fatal("-undo requires a Blu-ray ISO input");
+        if (o.analyze || o.dump_sei || o.list_subs || o.list_playlists ||
+            o.export_ofs || o.export_json || o.nsub_plane ||
+            o.set_default_sub || o.have_depth ||
+            o.have_min || o.have_max || o.have_interval || o.batch_job ||
+            o.from_ofs || o.from_json)
+            pf_fatal("-undo cannot be combined with other operations");
+        return pf_image_undo(o.input) == 0 ? 0 : 1;
+    }
+
+    if (pf_path_has_ext(o.input, ".iso")) {
+        int is_export = (o.export_ofs != NULL || o.export_json != NULL);
+        int is_sub = o.nsub_plane > 0;
+        int is_default_sub = o.set_default_sub != NULL;
+        int is_depth = o.have_depth;
+        int is_sweep = o.have_min || o.have_max || o.have_interval;
+        int is_batch = o.batch_job != NULL;
+        int is_import = o.from_ofs != NULL || o.from_json != NULL;
+        int is_write = is_sub || is_default_sub || is_depth || is_sweep ||
+                       is_batch || is_import;
+
+        if (!(o.analyze || o.dump_sei || o.list_subs || o.list_playlists ||
+              is_export || is_write))
+            pf_fatal("ISO input requires -analyze, -dump-sei, -list-subs, "
+                     "-list-playlists, -set-sub-plane, -set-default-sub, "
+                     "-depth, sweep options, -export-ofs or -export-json");
+
+        if (is_write) {
+            if (o.analyze || o.dump_sei || o.list_subs || o.list_playlists)
+                pf_fatal("an ISO write cannot be combined with analysis commands");
+            if (is_export)
+                pf_fatal("an ISO write cannot be combined with export");
+            if (o.output)
+                pf_fatal("ISO writes modify the image in place; do not give an "
+                         "output path");
+        }
+
+        if (o.list_playlists && is_export)
+            pf_fatal("-list-playlists cannot be combined with export");
+        if (o.export_ofs && o.export_json)
+            pf_fatal("-export-ofs and -export-json cannot be combined");
+        if (o.from_ofs && o.from_json)
+            pf_fatal("-from-ofs and -from-json cannot be combined");
+        if ((is_sub || is_default_sub) &&
+            (is_depth || is_sweep || is_batch || is_import))
+            pf_fatal("subtitle edits cannot be combined with depth edits");
+        if (is_import && (is_depth || is_sweep || is_batch))
+            pf_fatal("import cannot be combined with depth/sweep/batch options");
+        if (is_depth && is_sweep)
+            pf_fatal("-depth cannot be combined with sweep options");
+        if (is_batch && (o.have_plane || o.have_depth || is_sweep))
+            pf_fatal("-batch-job cannot be combined with manual plane/sweep options");
+
+        if (is_depth || is_sweep) {
+            if (!o.have_plane)
+                pf_fatal("-plane required with -depth or sweep options");
+            if (o.plane_is_list)
+                pf_fatal("-plane must be a single index for an ISO depth edit");
+            if (o.plane < 0 || o.plane >= MAX_PLANE_COUNT)
+                pf_fatal("plane must be 0..%d", MAX_PLANE_COUNT - 1);
+        }
+        if (is_depth) {
+            if (o.depth < -MAX_OFFSET || o.depth > MAX_OFFSET)
+                pf_fatal("depth must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
+        }
+        if (is_sweep) {
+            if (!o.have_min || !o.have_max || !o.have_interval)
+                pf_fatal("sweep needs -min-depth -max-depth -interval");
+            if (o.min_depth < -MAX_OFFSET || o.min_depth > MAX_OFFSET ||
+                o.max_depth < -MAX_OFFSET || o.max_depth > MAX_OFFSET)
+                pf_fatal("depths must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
+            if (o.interval <= 0)
+                pf_fatal("interval must be > 0");
+            if (o.min_depth > o.max_depth)
+                pf_fatal("min depth %d is above max depth %d",
+                         o.min_depth, o.max_depth);
+        }
+        if (is_write && (o.have_fps || o.dropframe))
+            pf_fatal("-fps/-dropframe apply to export only");
+        if (is_export && o.plane_is_list)
+            pf_fatal("-plane for export must be a single index");
+        if (is_export && o.have_fps && o.fps != 1 && o.fps != 2 && o.fps != 3 &&
+            o.fps != 4 && o.fps != 6 && o.fps != 7)
+            pf_fatal("-fps must be 1, 2, 3, 4, 6 or 7");
+        if (o.have_override) {
+            if (!is_import)
+                pf_fatal("-override-depth is only valid with -from-ofs or "
+                         "-from-json");
+            if (o.override_depth < -MAX_OFFSET || o.override_depth > MAX_OFFSET)
+                pf_fatal("-override-depth must be -%d..%d",
+                         MAX_OFFSET, MAX_OFFSET);
+        }
+
+        int targets[MAX_PLANES];
+        int ntargets = 0;
+        if (is_import && o.have_plane)
+            ntargets = parse_plane_spec(o.plane_spec, targets, MAX_PLANE_COUNT);
+
+        IsoPlaneSpec specs[MAX_PLANES];
+        int nspec = 0;
+        if (is_batch) {
+            BatchEnt ents[MAX_PLANES];
+            parse_batch(o.batch_job, ents, &nspec, o.force);
+            for (int i = 0; i < nspec; i++) {
+                specs[i].plane = ents[i].plane;
+                specs[i].mode = ents[i].mode;
+                specs[i].depth = ents[i].depth;
+                specs[i].min_depth = ents[i].min;
+                specs[i].max_depth = ents[i].max;
+                specs[i].interval = ents[i].interval;
+            }
+        }
+
+        IsoRequest req;
+        memset(&req, 0, sizeof(req));
+        req.input = o.input;
+        req.report = o.report;
+        req.playlist = o.playlist;
+        req.export_ofs = o.export_ofs;
+        req.export_json = o.export_json;
+        req.sub_plane = o.sub_plane;
+        req.nsub_plane = o.nsub_plane;
+        req.set_default_sub = o.set_default_sub;
+        req.analyze = o.analyze;
+        req.json_output = o.json_output;
+        req.dump_sei = o.dump_sei;
+        req.list_subs = o.list_subs;
+        req.list_playlists = o.list_playlists;
+        req.debug = o.debug;
+        req.show_empty = o.show_empty;
+        req.io_stats = o.io_stats;
+        req.dry_run = o.dry_run;
+        req.have_fps = o.have_fps;
+        req.fps = o.fps;
+        req.drop_frame = o.dropframe;
+        req.have_plane = o.have_plane;
+        req.plane = o.plane;
+        req.have_depth = is_depth;
+        req.depth = is_depth ? pf_depth_value(o.depth, o.force, "-depth") : 0;
+        req.have_min = is_sweep;
+        req.min_depth = is_sweep ?
+            pf_depth_value(o.min_depth, o.force, "-min-depth") : 0;
+        req.have_max = is_sweep;
+        req.max_depth = is_sweep ?
+            pf_depth_value(o.max_depth, o.force, "-max-depth") : 0;
+        req.have_interval = is_sweep;
+        req.interval = is_sweep ? o.interval : 0;
+        req.batch = is_batch ? specs : NULL;
+        req.nbatch = nspec;
+        req.from_ofs = o.from_ofs;
+        req.from_json = o.from_json;
+        req.have_override = o.have_override;
+        req.override_depth = o.override_depth;
+        req.targets = targets;
+        req.ntargets = ntargets;
+        req.force = o.force;
+        return iso_run(&req);
+    }
+
+    if (o.nsub_plane)
+        pf_fatal("-set-sub-plane requires a Blu-ray ISO input");
+    if (o.set_default_sub)
+        pf_fatal("-set-default-sub requires a Blu-ray ISO input");
+
+    if (o.list_subs)
+        pf_fatal("-list-subs requires a Blu-ray ISO input");
+    if (o.list_playlists)
+        pf_fatal("-list-playlists requires a Blu-ray ISO input");
+    if (o.playlist)
+        pf_fatal("-playlist requires a Blu-ray ISO input");
+    if (o.dry_run)
+        pf_fatal("-dry-run requires a Blu-ray ISO input");
+    if (o.io_stats)
+        pf_fatal("-io-stats requires a Blu-ray ISO input");
 
     if (o.analyze || o.dump_sei)
         return cmd_analyze(&o);
@@ -650,7 +943,7 @@ int main(int argc, char **argv)
             pf_fatal("-override-depth is only valid with -from-ofs");
         return cmd_export(o.input, o.export_ofs,
                           o.have_fps ? o.fps : 0, o.have_fps, o.dropframe,
-                          o.have_plane, o.plane, o.force);
+                          o.have_plane, o.plane, o.force, o.debug);
     }
 
     if (o.export_json) {
@@ -663,7 +956,7 @@ int main(int argc, char **argv)
             pf_fatal("-override-depth is only valid with -from-ofs or -from-json");
         return cmd_export_json(o.input, o.export_json,
                                o.have_fps ? o.fps : 0, o.have_fps, o.dropframe,
-                               o.have_plane, o.plane, o.force);
+                               o.have_plane, o.plane, o.force, o.debug);
     }
 
     if (o.ofs_to_json) {
@@ -697,15 +990,15 @@ int main(int argc, char **argv)
         int targets[MAX_PLANES];
         int ntargets = 0;
         if (o.have_plane)
-            ntargets = parse_plane_spec(o.plane_spec, targets, MAX_PLANES);
+            ntargets = parse_plane_spec(o.plane_spec, targets, MAX_PLANE_COUNT);
 
         if (o.from_json)
             return cmd_import_json(o.input, o.output, o.from_json,
                                    o.have_override, o.override_depth,
-                                   o.base_view, targets, ntargets, o.force);
+                                   o.base_view, targets, ntargets, o.force, o.debug);
         return cmd_import(o.input, o.output, o.from_ofs,
                           o.have_override, o.override_depth, o.base_view,
-                          targets, ntargets, o.force);
+                          targets, ntargets, o.force, o.debug);
     }
 
     if (!o.output)

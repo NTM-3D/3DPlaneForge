@@ -48,7 +48,41 @@ int ofmd_fields(const uint8_t *o, size_t n, OfmdFields *f)
     return 0;
 }
 
+void ofmd_set_pts(uint8_t *o, uint64_t pts)
+{
+    pts &= (UINT64_C(1) << 33) - 1;
+    o[5] = (uint8_t)((pts >> 30) & 0x07);
+    o[6] = (uint8_t)(0x80 | ((pts >> 23) & 0x7f));
+    o[7] = (uint8_t)(pts >> 15);
+    o[8] = (uint8_t)(0x80 | ((pts >> 8) & 0x7f));
+    o[9] = (uint8_t)pts;
+}
+
+void pf_frame_rate_text(int code, char *out, size_t cap)
+{
+    const char *rate;
+
+    switch (code) {
+    case 1: rate = "23.976"; break;
+    case 2: rate = "24";     break;
+    case 3: rate = "25";     break;
+    case 4: rate = "29.97";  break;
+    case 5: rate = "30";     break;
+    case 6: rate = "50";     break;
+    case 7: rate = "59.94";  break;
+    default: rate = NULL;    break;
+    }
+
+    if (rate)
+        snprintf(out, cap, "%s (%d)", rate, code);
+    else if (code >= 0)
+        snprintf(out, cap, "unknown (%d)", code);
+    else
+        snprintf(out, cap, "-");
+}
+
 uint8_t *build_ofmd_block(int n_planes, int n_frames, int frame_rate,
+                          uint64_t pts,
                           const uint8_t *plane_data, size_t plane_data_len,
                           size_t *out_len)
 {
@@ -59,11 +93,7 @@ uint8_t *build_ofmd_block(int n_planes, int n_frames, int frame_rate,
 
     memcpy(h, OFMD_MAGIC, 4);
     h[4]  = (uint8_t)(0x80 | (frame_rate & 0x0f));
-    h[5]  = 0x01;
-    h[6]  = 0x00;
-    h[7]  = 0x01;
-    h[8]  = 0x00;
-    h[9]  = 0x01;
+    ofmd_set_pts(h, pts);
     h[10] = (uint8_t)(n_planes & 0x7f);
     h[11] = (uint8_t)(n_frames & 0x7f);
     h[12] = 0x80;

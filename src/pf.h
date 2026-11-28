@@ -22,11 +22,19 @@
 #define NAL_TYPE_AUD 9
 #define NAL_TYPE24 24
 
+static inline int pf_is_video_slice(int type)
+{
+    return (type >= NAL_SLICE && type <= NAL_IDR) ||
+           (type >= 19 && type <= 21);
+}
+
 /* OFMD offset-metadata ------------------------------------------------ */
 #define OFMD_MAGIC     "OFMD"
 #define OFMD_MAGIC_LEN 4
 #define OFMD_HDR       14    /* bytes of the OFMD header (incl. magic)   */
-#define MAX_PLANES     32
+#define MAX_PLANES     64
+#define MAX_PLANE_COUNT 32   /* supported 3D plane count (planes 0..31)  */
+#define DEFAULT_PLANES 32    /* plane count for new OFMD in raw streams   */
 #define MAX_OFFSET     127
 
 /* OFS 3D-Plane files -------------------------------------------------- */
@@ -56,6 +64,7 @@ typedef struct {
     long long   total;
     long long   start_ms;
     long long   last_ms;
+    size_t      line_width;
     int         active;
 } PfProgress;
 
@@ -104,10 +113,17 @@ typedef struct {
 /* Find "OFMD" magic; requires index > 0 and enough header bytes. */
 long find_ofmd(const uint8_t *p, size_t n);
 int  ofmd_fields(const uint8_t *o, size_t n, OfmdFields *f);
+void ofmd_set_pts(uint8_t *o, uint64_t pts);
+
+/* Human-readable OFMD frame rate: "23.976 (1)", "25 (3)", "-" when unknown.
+ * The numeric code stays the stored form used by OFS and plane JSON. */
+void pf_frame_rate_text(int code, char *out, size_t cap);
 
 /* Build a raw OFMD block for n_planes planes / n_frames frames.
- * plane_data is optional (NULL -> all 0x80).  Result malloc'd. */
+ * pts is the 33-bit 90 kHz timestamp; plane_data is optional (NULL -> all
+ * 0x80).  Result malloc'd. */
 uint8_t *build_ofmd_block(int n_planes, int n_frames, int frame_rate,
+                          uint64_t pts,
                           const uint8_t *plane_data, size_t plane_data_len,
                           size_t *out_len);
 
@@ -163,6 +179,10 @@ typedef struct {
 } ScanResult;
 
 void scan_result_free(ScanResult *r);
+void pf_print_plane_summary(FILE *out, const ScanResult *r, int show_empty);
+
+/* Accumulate one Annex-B NAL into a scan result. */
+void pf_scan_note_nal(ScanResult *out, const uint8_t *nal, size_t nal_len);
 
 /* Full streaming analysis of an MVC stream.  Returns 0 on success. */
 int pf_scan(const char *path, ScanResult *out);
@@ -249,6 +269,16 @@ typedef struct {
 } PlaneSet;
 
 void planeset_free(PlaneSet *s);
+void pf_print_export_details(const PlaneSet *set, long long messages);
+
+/* Read a set of OFS files from a file or a directory of per-plane files. */
+void pf_load_ofs_set(const char *path, PlaneSet *out);
+
+/* Map loaded planes onto target plane indices.  With no targets, each plane
+ * keeps its file id; one target is the base of a consecutive range; several
+ * targets must match the number of loaded planes. */
+int pf_map_import_targets(const PlaneSet *set, const int *targets,
+                          int ntargets, int *file_plane, const char *what);
 
 /* Read plane JSON from a file or a directory of per-plane files. */
 int  pjson_read(const char *path, PlaneSet *out);
@@ -273,17 +303,17 @@ int  pf_path_has_ext(const char *path, const char *ext);
 /* ── high level operations ─────────────────────────────────────────── */
 int cmd_export(const char *in_path, const char *out_dir,
                int fps_override, int have_fps, int drop_frame,
-               int have_plane, int only_plane, int force);
+               int have_plane, int only_plane, int force, int debug);
 int cmd_export_json(const char *in_path, const char *out_path,
                     int fps_override, int have_fps, int drop_frame,
-                    int have_plane, int only_plane, int force);
+                    int have_plane, int only_plane, int force, int debug);
 int cmd_import(const char *in_path, const char *out_path, const char *from_ofs,
                int have_override, int override_depth, const char *base_view,
-               const int *targets, int ntargets, int force);
+               const int *targets, int ntargets, int force, int debug);
 int cmd_import_json(const char *in_path, const char *out_path,
                     const char *from_json,
                     int have_override, int override_depth, const char *base_view,
-                    const int *targets, int ntargets, int force);
+                    const int *targets, int ntargets, int force, int debug);
 int cmd_ofs_to_json(const char *from_ofs, const char *out_path, int force);
 int cmd_json_to_ofs(const char *from_json, const char *out_path, int force);
 

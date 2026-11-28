@@ -12,7 +12,7 @@ RM := rm -f
 
 CC     ?= gcc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra
-SRCS   := src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c src/pjson.c src/main.c
+SRCS   := src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c src/pjson.c src/pfio.c src/udf.c src/bdmv.c src/m2ts.c src/tswrite.c src/isofs.c src/main.c
 OBJS   := $(SRCS:.c=.o)
 
 all: $(BIN)

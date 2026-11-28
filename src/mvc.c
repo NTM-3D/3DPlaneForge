@@ -21,6 +21,43 @@ int pf_byte_to_depth(uint8_t b)
     return (b & 0x80) ? -(int)(b & 0x7f) : (int)(b & 0x7f);
 }
 
+void pf_print_plane_summary(FILE *out, const ScanResult *r, int show_empty)
+{
+    if (!r->ofmd_messages) {
+        fputs("No 3D planes found.\n", out);
+        return;
+    }
+
+    if (r->frame_rate >= 0) {
+        char rate[32];
+        pf_frame_rate_text(r->frame_rate, rate, sizeof(rate));
+        char *code = strchr(rate, ' ');
+        if (code)
+            *code = '\0';
+        fprintf(out, "Frame rate: %s fps\n", rate);
+    }
+
+    int shown = 0;
+    for (int p = 0; p < r->planes; p++) {
+        const PlaneStat *st = &r->ps[p];
+        int mn = st->have_minmax ? st->min : 0;
+        int mx = st->have_minmax ? st->max : 0;
+        int empty = mn == 0 && mx == 0;
+        if (empty && !show_empty)
+            continue;
+        if (!shown++) {
+            fputs("\n3D planes\n", out);
+            fputs("  Plane  Type          Frames  Min depth  Max depth     Changes\n", out);
+            fputs("  -----  --------  ----------  ---------  ---------  ----------\n", out);
+        }
+        fprintf(out, "  %-5d  %-8s  %10lld  %9d  %9d  %10lld\n",
+                p, empty ? "Empty" : mn == mx ? "Fixed" : "Dynamic",
+                st->frames, mn, mx, st->changes);
+    }
+    if (!shown)
+        fputs("No planes with depth settings found.\n", out);
+}
+
 /* Depth 0 marks an empty plane and is not a valid 3D-plane depth.  A plane
  * whose frames are all 0x80 is an empty plane, not a depth-0 plane, and is
  * left alone.  Otherwise every 0x80 frame is a depth-0 frame: fatal without
@@ -164,6 +201,76 @@ void scan_result_free(ScanResult *r)
     r->ps = NULL;
 }
 
+void pf_scan_note_nal(ScanResult *out, const uint8_t *nal, size_t nal_len)
+{
+    int nt = nal_len ? (nal[0] & 0x1f) : -1;
+
+    if (nt >= 0 && nt < 32)
+        out->nal_counts[nt]++;
+    out->nal_total++;
+
+    if (nt != NAL_SEI)
+        return;
+    if (out->first_sei_hdr < 0 && nal_len > 0)
+        out->first_sei_hdr = nal[0];
+    if (nal_len <= 1)
+        return;
+
+    size_t rlen = 0;
+    uint8_t *rbsp = ebsp_to_rbsp(nal + 1, nal_len - 1, &rlen);
+    long idx = find_ofmd(rbsp, rlen);
+    if (idx >= 0) {
+        out->has_ofmd = 1;
+        out->ofmd_messages++;
+        OfmdFields f;
+        if (ofmd_fields(rbsp + idx, rlen - (size_t)idx, &f) == 0) {
+            if (f.planes > out->planes) {
+                int old = out->planes;
+                out->ps = (PlaneStat *)realloc(out->ps, sizeof(PlaneStat) * f.planes);
+                if (!out->ps) pf_fatal("out of memory");
+                for (int q = old; q < f.planes; q++)
+                    memset(&out->ps[q], 0, sizeof(PlaneStat));
+                out->planes = f.planes;
+            }
+            if (f.frame_rate >= 1 && f.frame_rate <= 7 && f.frames > 0) {
+                if (out->frame_rate < 0)
+                    out->frame_rate = f.frame_rate;
+                out->total_frames += f.frames;
+
+                int np = f.planes, nfr = f.frames;
+                size_t base = (size_t)idx + OFMD_HDR;
+                for (int p = 0; p < np; p++) {
+                    size_t start = base + (size_t)p * nfr;
+                    if (start + (size_t)nfr > rlen) /* malformed */
+                        break;
+                    PlaneStat *st = &out->ps[p];
+                    st->frames += nfr;
+                    int prev = st->last;
+                    int prev_d = 0;
+                    for (int i = 0; i < nfr; i++) {
+                        uint8_t b = rbsp[start + i];
+                        int d = (b & 0x80) ? -(b & 0x7f) : (b & 0x7f);
+                        if (!st->have_minmax) { st->min = st->max = d; st->have_minmax = 1; }
+                        else {
+                            if (d < st->min) st->min = d;
+                            if (d > st->max) st->max = d;
+                        }
+                        if (i == 0) {
+                            if (st->have_last && d != prev) st->changes++;
+                        } else if (d != prev_d) {
+                            st->changes++;
+                        }
+                        prev_d = d;
+                        st->last = d;
+                        st->have_last = 1;
+                    }
+                }
+            }
+        }
+    }
+    free(rbsp);
+}
+
 int pf_scan(const char *path, ScanResult *out)
 {
     FILE *fp = fopen(path, "rb");
@@ -181,69 +288,7 @@ int pf_scan(const char *path, ScanResult *out)
     int ret;
     while ((ret = pf_reader_next(&r)) == PF_NAL) {
         pf_progress_tick(&pr, r.bytes_read);
-        int nt = r.nal_type;
-        if (nt >= 0 && nt < 32)
-            out->nal_counts[nt]++;
-        out->nal_total++;
-
-        if (nt != NAL_SEI)
-            continue;
-        if (out->first_sei_hdr < 0 && r.nal_len > 0)
-            out->first_sei_hdr = r.nal[0];
-
-        size_t rlen = 0;
-        uint8_t *rbsp = ebsp_to_rbsp(r.nal + 1, r.nal_len - 1, &rlen);
-        long idx = find_ofmd(rbsp, rlen);
-        if (idx >= 0) {
-            out->has_ofmd = 1;
-            out->ofmd_messages++;
-            OfmdFields f;
-            if (ofmd_fields(rbsp + idx, rlen - (size_t)idx, &f) == 0) {
-                if (f.planes > out->planes) {
-                    int old = out->planes;
-                    out->ps = (PlaneStat *)realloc(out->ps, sizeof(PlaneStat) * f.planes);
-                    if (!out->ps) pf_fatal("out of memory");
-                    for (int q = old; q < f.planes; q++)
-                        memset(&out->ps[q], 0, sizeof(PlaneStat));
-                    out->planes = f.planes;
-                }
-                if (f.frame_rate >= 1 && f.frame_rate <= 7 && f.frames > 0) {
-                    if (out->frame_rate < 0)
-                        out->frame_rate = f.frame_rate;
-                    out->total_frames += f.frames;
-
-                    int np = f.planes, nfr = f.frames;
-                    size_t base = (size_t)idx + OFMD_HDR;
-                    for (int p = 0; p < np; p++) {
-                        size_t start = base + (size_t)p * nfr;
-                        if (start + (size_t)nfr > rlen) /* malformed */
-                            break;
-                        PlaneStat *st = &out->ps[p];
-                        st->frames += nfr;
-                        int prev = st->last;
-                        int prev_d = 0;
-                        for (int i = 0; i < nfr; i++) {
-                            uint8_t b = rbsp[start + i];
-                            int d = (b & 0x80) ? -(b & 0x7f) : (b & 0x7f);
-                            if (!st->have_minmax) { st->min = st->max = d; st->have_minmax = 1; }
-                            else {
-                                if (d < st->min) st->min = d;
-                                if (d > st->max) st->max = d;
-                            }
-                            if (i == 0) {
-                                if (st->have_last && d != prev) st->changes++;
-                            } else if (d != prev_d) {
-                                st->changes++;
-                            }
-                            prev_d = d;
-                            st->last = d;
-                            st->have_last = 1;
-                        }
-                    }
-                }
-            }
-        }
-        free(rbsp);
+        pf_scan_note_nal(out, r.nal, r.nal_len);
     }
 
     pf_progress_end(&pr);
@@ -562,7 +607,8 @@ static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
             pd[off + i] = s ? src_next(s) : 0x80;
     }
     size_t ofmdlen = 0;
-    uint8_t *ofmd = build_ofmd_block(n_planes_new, (int)gl, 1, pd, body, &ofmdlen);
+    uint8_t *ofmd = build_ofmd_block(n_planes_new, (int)gl, 1, 0, pd, body,
+                                     &ofmdlen);
     free(pd);
     size_t seilen = 0;
     uint8_t *sei = build_ofmd_sei_nal(ofmd, ofmdlen, (uint8_t)sei_hdr_byte, &seilen);
@@ -573,9 +619,7 @@ static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
     st->messages_modified++;
 }
 
-/* Insert the OFMD SEI NALs at the GOP boundaries.  The frame markers are
- * type-24 NALs, or AUD NALs when the stream holds none of the former; an
- * AUD is followed by the SEI NALs of its access unit. */
+/* Insert the OFMD SEI before the first slice of each GOP-start access unit. */
 static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
                      WriteStats *st, long long *gops, int ngops,
                      int n_planes_new, int sei_hdr_byte, int marker_type)
@@ -593,7 +637,7 @@ static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
     long long marker_idx = 0;
     int gop_idx = 0;
     long long next_gop_at = ngops ? start[0] : 0;
-    int after_marker = (marker_type != NAL_TYPE24);
+    long long pending_frames = 0;
 
     PfProgress pr;
     pf_progress_start(&pr, "Injecting", pf_file_size(in_path));
@@ -604,26 +648,31 @@ static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
             fwrite(r.gap, 1, r.gap_len, out);
 
         int is_marker = (r.nal_type == marker_type);
-        int inject = is_marker && gop_idx < ngops && marker_idx >= next_gop_at;
-        long long gl = 0;
-        if (inject) {
-            gl = gops[gop_idx];
-            if (gl <= 0 || gl > MAX_OFFSET) { free(start); pf_fatal("invalid GOP length %lld for OFMD (max %d)", gl, MAX_OFFSET); }
-            if (!after_marker)
-                inject_ofmd_sei(out, sources, n_planes_new, gl, sei_hdr_byte, st);
+        if (is_marker) {
+            if (pending_frames)
+                pf_fatal("GOP-start access unit has no video slice for OFMD insertion");
+            if (gop_idx < ngops && marker_idx >= next_gop_at) {
+                pending_frames = gops[gop_idx];
+                if (pending_frames <= 0 || pending_frames > MAX_OFFSET) {
+                    free(start);
+                    pf_fatal("invalid GOP length %lld for OFMD (max %d)",
+                             pending_frames, MAX_OFFSET);
+                }
+                gop_idx++;
+                if (gop_idx < ngops) next_gop_at = start[gop_idx];
+            }
+            marker_idx++;
+        } else if (pending_frames && pf_is_video_slice(r.nal_type)) {
+            inject_ofmd_sei(out, sources, n_planes_new, pending_frames,
+                            sei_hdr_byte, st);
+            pending_frames = 0;
         }
         fwrite(r.sc, 1, r.sc_len, out);
         fwrite(r.nal, 1, r.nal_len, out);
-        if (inject) {
-            if (after_marker)
-                inject_ofmd_sei(out, sources, n_planes_new, gl, sei_hdr_byte, st);
-            gop_idx++;
-            if (gop_idx < ngops) next_gop_at = start[gop_idx];
-        }
-        if (is_marker)
-            marker_idx++;
         pf_progress_tick(&pr, r.bytes_read);
     }
+    if (pending_frames)
+        pf_fatal("GOP-start access unit has no video slice for OFMD insertion");
     if (ret == PF_TAIL && r.gap_len)
         fwrite(r.gap, 1, r.gap_len, out);
 
@@ -658,8 +707,7 @@ static int write_stream_impl(const char *in_path, const char *out_path,
         if (!base_view) {
             fclose(fo);
             if (!pre) scan_result_free(&local);
-            pf_fatal("input contains no OFMD offset-metadata; supply -base-view "
-                     "so GOP boundaries can be determined");
+            pf_fatal("no 3D planes found; provide the base video with -base-view");
         }
         int marker_type = NAL_TYPE24;
         if (sr->nal_counts[NAL_TYPE24] == 0) {
@@ -680,7 +728,7 @@ static int write_stream_impl(const char *in_path, const char *out_path,
             pf_warn("base view has %lld frame(s) but MVC has %lld frame "
                     "marker(s); offset metadata may be misaligned",
                     total, sr->nal_counts[marker_type]);
-        int np = force_planes_new > 0 ? force_planes_new : MAX_PLANES;
+        int np = force_planes_new > 0 ? force_planes_new : DEFAULT_PLANES;
         int seihdr = sr->first_sei_hdr >= 0 ? sr->first_sei_hdr : 0x06;
         rc = write_new(in_path, fo, sources, st, gops, nchunk, np, seihdr, marker_type);
         free(gops);
@@ -789,7 +837,7 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
     fclose(fp);
 
     if (np == 0 || frame_rate < 0)
-        pf_fatal("no OFMD offset-metadata found in '%s'", in_path);
+        pf_fatal("no 3D planes found in '%s'", in_path);
 
     if (have_plane && (only_plane < 0 || only_plane >= np))
         pf_fatal("plane %d is not present (input has %d plane(s))", only_plane, np);
@@ -834,9 +882,22 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
 }
 
 /* ── export to OFS ──────────────────────────────────────────────────── */
+void pf_print_export_details(const PlaneSet *set, long long messages)
+{
+    printf("Details: %lld OFMD message(s)\n", messages);
+    for (int i = 0; i < set->n; i++) {
+        const OfsPlane *plane = &set->planes[i];
+        char rate[32];
+        pf_frame_rate_text(plane->frame_rate, rate, sizeof(rate));
+        printf("  Plane %d: %u frames, frame rate %s, %s\n",
+               plane->plane_id, plane->num_frames, rate,
+               plane->drop_frame ? "drop-frame" : "non-drop");
+    }
+}
+
 int cmd_export(const char *in_path, const char *out_dir, int fps_override,
                int have_fps, int drop_frame, int have_plane, int only_plane,
-               int force)
+               int force, int debug)
 {
     PlaneSet set;
     long long msgs = 0;
@@ -852,9 +913,6 @@ int cmd_export(const char *in_path, const char *out_dir, int fps_override,
         snprintf(name, sizeof(name), "3D-Plane-%02d.ofs", o->plane_id);
         pf_join_path(path, sizeof(path), out_dir, name);
         if (ofs_write(path, o) == 0) {
-            printf("%s: %u frames (frame_rate %d, %s)\n",
-                   name, o->num_frames, o->frame_rate,
-                   o->drop_frame ? "drop-frame" : "non-drop");
             written++;
         }
     }
@@ -862,8 +920,9 @@ int cmd_export(const char *in_path, const char *out_dir, int fps_override,
     if (have_plane && written == 0)
         pf_fatal("plane %d has no defined depth data in '%s'", only_plane, in_path);
 
-    printf("Exported %d plane(s) from %lld OFMD message(s) to '%s'\n",
-           written, msgs, out_dir);
+    printf("Exported %d plane(s) to '%s'\n", written, out_dir);
+    if (debug)
+        pf_print_export_details(&set, msgs);
 
     planeset_free(&set);
     return 0;
@@ -872,7 +931,7 @@ int cmd_export(const char *in_path, const char *out_dir, int fps_override,
 /* ── export to JSON ─────────────────────────────────────────────────── */
 int cmd_export_json(const char *in_path, const char *out_path, int fps_override,
                     int have_fps, int drop_frame, int have_plane, int only_plane,
-                    int force)
+                    int force, int debug)
 {
     PlaneSet set;
     long long msgs = 0;
@@ -885,18 +944,12 @@ int cmd_export_json(const char *in_path, const char *out_path, int fps_override,
         pf_fatal("cannot write plane JSON to '%s'", out_path);
     }
 
-    for (int i = 0; i < set.n; i++) {
-        OfsPlane *o = &set.planes[i];
-        printf("plane %d: %u frames (frame_rate %d, %s)\n",
-               o->plane_id, o->num_frames, o->frame_rate,
-               o->drop_frame ? "drop-frame" : "non-drop");
-    }
-
     if (have_plane && set.n == 0)
         pf_fatal("plane %d has no defined depth data in '%s'", only_plane, in_path);
 
-    printf("Exported %d plane(s) from %lld OFMD message(s) to '%s'\n",
-           set.n, msgs, out_path);
+    printf("Exported %d plane(s) to '%s'\n", set.n, out_path);
+    if (debug)
+        pf_print_export_details(&set, msgs);
 
     planeset_free(&set);
     return 0;
@@ -923,7 +976,7 @@ static int collect_ofs_files(const char *from_ofs, char paths[][4096], int max)
     return n;
 }
 
-static void load_ofs_set(const char *from_ofs, PlaneSet *out)
+void pf_load_ofs_set(const char *from_ofs, PlaneSet *out)
 {
     char paths[MAX_PLANES][4096];
     int nfiles = collect_ofs_files(from_ofs, paths, MAX_PLANES);
@@ -954,29 +1007,26 @@ static void load_ofs_set(const char *from_ofs, PlaneSet *out)
 }
 
 /* ── import into an MVC stream ─────────────────────────────────────── */
-static int import_plane_set(const char *in_path, const char *out_path,
-                             PlaneSet *set, int have_override, int override_depth,
-                             const char *base_view, const int *targets,
-                             int ntargets, int force, const char *what)
+int pf_map_import_targets(const PlaneSet *set, const int *targets,
+                          int ntargets, int *file_plane, const char *what)
 {
     int nloaded = set->n;
 
-    /* Map each loaded plane onto a target plane index. */
-    int file_plane[MAX_PLANES];
     if (ntargets == 0) {
         for (int i = 0; i < nloaded; i++) {
             int id = set->planes[i].plane_id;
-            if (id < 0 || id >= MAX_PLANES)
+            if (id < 0 || id >= MAX_PLANE_COUNT)
                 pf_fatal("%s plane %d has an out-of-range plane id %d", what, i, id);
             file_plane[i] = id;
         }
     } else if (ntargets == 1) {
         int base = targets[0];
-        if (base < 0 || base >= MAX_PLANES)
-            pf_fatal("target plane %d is out of range 0..%d", base, MAX_PLANES - 1);
-        if (base + nloaded > MAX_PLANES)
+        if (base < 0 || base >= MAX_PLANE_COUNT)
+            pf_fatal("target plane %d is out of range 0..%d", base,
+                     MAX_PLANE_COUNT - 1);
+        if (base + nloaded > MAX_PLANE_COUNT)
             pf_fatal("target range %d..%d exceeds plane %d",
-                     base, base + nloaded - 1, MAX_PLANES - 1);
+                     base, base + nloaded - 1, MAX_PLANE_COUNT - 1);
         for (int i = 0; i < nloaded; i++)
             file_plane[i] = base + i;
     } else {
@@ -984,8 +1034,9 @@ static int import_plane_set(const char *in_path, const char *out_path,
             pf_fatal("plane list names %d plane(s) but %d %s file(s) were found",
                      ntargets, nloaded, what);
         for (int i = 0; i < nloaded; i++) {
-            if (targets[i] < 0 || targets[i] >= MAX_PLANES)
-                pf_fatal("target plane %d is out of range 0..%d", targets[i], MAX_PLANES - 1);
+            if (targets[i] < 0 || targets[i] >= MAX_PLANE_COUNT)
+                pf_fatal("target plane %d is out of range 0..%d", targets[i],
+                         MAX_PLANE_COUNT - 1);
             file_plane[i] = targets[i];
         }
     }
@@ -998,6 +1049,19 @@ static int import_plane_set(const char *in_path, const char *out_path,
             pf_fatal("two %s planes map to plane %d", what, id);
         have[id] = 1;
     }
+    return nloaded;
+}
+
+static int import_plane_set(const char *in_path, const char *out_path,
+                             PlaneSet *set, int have_override, int override_depth,
+                             const char *base_view, const int *targets,
+                             int ntargets, int force, int debug, const char *what)
+{
+    int nloaded = set->n;
+
+    /* Map each loaded plane onto a target plane index. */
+    int file_plane[MAX_PLANES];
+    pf_map_import_targets(set, targets, ntargets, file_plane, what);
 
     for (int i = 0; i < nloaded; i++) {
         OfsPlane *o = &set->planes[i];
@@ -1027,7 +1091,7 @@ static int import_plane_set(const char *in_path, const char *out_path,
         N = sr.total_frames;
     } else {
         if (!base_view)
-            pf_fatal("input has no OFMD; supply -base-view to import metadata");
+            pf_fatal("no 3D planes found; provide the base video with -base-view");
         N = pf_base_view_frames(base_view);
     }
 
@@ -1071,22 +1135,22 @@ static int import_plane_set(const char *in_path, const char *out_path,
     printf("Imported %d %s plane(s) into '%s'%s\n",
            nloaded, what, out_path,
            mismatch ? " (frame-count mismatch overridden)" : "");
-    printf("OFMD messages changed: %lld, planes created: %lld\n",
-           st.messages_modified, st.planes_created);
-
+    if (debug)
+        printf("Details: %lld OFMD message(s) modified, %lld plane(s) created\n",
+               st.messages_modified, st.planes_created);
     scan_result_free(&sr);
     return rc;
 }
 
 int cmd_import(const char *in_path, const char *out_path, const char *from_ofs,
                int have_override, int override_depth, const char *base_view,
-               const int *targets, int ntargets, int force)
+               const int *targets, int ntargets, int force, int debug)
 {
     PlaneSet set;
-    load_ofs_set(from_ofs, &set);
+    pf_load_ofs_set(from_ofs, &set);
     int rc = import_plane_set(in_path, out_path, &set, have_override,
                               override_depth, base_view, targets, ntargets,
-                              force, "OFS");
+                              force, debug, "OFS");
     planeset_free(&set);
     return rc;
 }
@@ -1094,14 +1158,14 @@ int cmd_import(const char *in_path, const char *out_path, const char *from_ofs,
 int cmd_import_json(const char *in_path, const char *out_path,
                     const char *from_json,
                     int have_override, int override_depth, const char *base_view,
-                    const int *targets, int ntargets, int force)
+                    const int *targets, int ntargets, int force, int debug)
 {
     PlaneSet set;
     if (pjson_read(from_json, &set) != 0)
         pf_fatal("cannot read plane JSON from '%s'", from_json);
     int rc = import_plane_set(in_path, out_path, &set, have_override,
                               override_depth, base_view, targets, ntargets,
-                              force, "JSON");
+                              force, debug, "JSON");
     planeset_free(&set);
     return rc;
 }
@@ -1110,7 +1174,7 @@ int cmd_import_json(const char *in_path, const char *out_path,
 int cmd_ofs_to_json(const char *from_ofs, const char *out_path, int force)
 {
     PlaneSet set;
-    load_ofs_set(from_ofs, &set);
+    pf_load_ofs_set(from_ofs, &set);
 
     PlaneSet keep;
     memset(&keep, 0, sizeof(keep));
@@ -1167,8 +1231,6 @@ int cmd_json_to_ofs(const char *from_json, const char *out_path, int force)
         pf_ensure_parent_dir(out_path);
         if (ofs_write(out_path, &set.planes[0]) != 0)
             pf_fatal("cannot write '%s'", out_path);
-        printf("%s: %u frames (plane %d)\n", out_path,
-               set.planes[0].num_frames, set.planes[0].plane_id);
     } else {
         pf_ensure_dir(out_path);
         for (int i = 0; i < set.n; i++) {
@@ -1178,7 +1240,6 @@ int cmd_json_to_ofs(const char *from_json, const char *out_path, int force)
             pf_join_path(path, sizeof(path), out_path, name);
             if (ofs_write(path, o) != 0)
                 pf_fatal("cannot write '%s'", path);
-            printf("%s: %u frames (plane %d)\n", name, o->num_frames, o->plane_id);
         }
     }
 

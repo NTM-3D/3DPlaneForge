@@ -4,8 +4,9 @@
 !/README.md
 !/Makefile
 !/build.bat
+!/PLAN.md
 !/src/
-!/test_suite.py
+!/CHANGELOG.md
 
 # Build output
 *.o
