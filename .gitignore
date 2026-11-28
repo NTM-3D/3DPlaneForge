@@ -6,7 +6,6 @@
 !/build.bat
 !/PLAN.md
 !/src/
-!/CHANGELOG.md
 
 # Build output
 *.o
