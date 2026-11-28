@@ -4,15 +4,18 @@
 
 ### Added
 
-- Blu-ray ISO analysis, playlist selection and listing, subtitle-track listing,
-  OFS/JSON plane export and import, and subtitle plane/default-track editing.
-- Fixed-depth, sweep, batch, and import edits for existing ISO plane metadata.
-- Transactional ISO writes with an undo journal, including supported image
-  growth when adding planes to an image that already contains plane metadata.
-- JSON analysis reports and clearer playlist, subtitle, and progress output.
+- Blu-ray ISO support: analyze discs, select and list playlists, and inspect
+  subtitle tracks and their plane assignments.
+- Subtitle editing to assign tracks to planes and select the default subtitle
+  track.
+- Plane export and import in OFS and JSON formats, plus fixed-depth, sweep, and
+  batch edits of plane metadata in ISO images.
+- Journaled ISO writes with undo, including supported image growth when adding
+  planes to an image that already contains plane metadata.
+- JSON analysis reports and playlist diagnostics.
 
-### Changed
+### Limitations
 
-- Requests to add plane metadata to an ISO that has none are safely rejected.
-- Plane operations are limited to indexes 0 through 31.
-- Existing plane edits and subtitle operations remain available.
+- ISO editing requires existing plane metadata; adding metadata to an ISO with
+  no planes is unsupported.
+- Plane indexes are limited to 0 through 31.
