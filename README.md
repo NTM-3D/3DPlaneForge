@@ -20,12 +20,13 @@ or manually:
 
 ```
 windres src/version.rc -O coff -o src/version_rc.o
-gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.2.exe \
+gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.3.exe \
     src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c \
-    src/pjson.c src/main.c src/version_rc.o
+    src/pjson.c src/pfio.c src/udf.c src/bdmv.c src/m2ts.c src/tswrite.c \
+    src/isofs.c src/main.c src/version_rc.o
 ```
 
-On Windows the result is `3DPlaneForge_v0.2.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
+On Windows the result is `3DPlaneForge_v0.3.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
 
 The version is set only in `src/version.h`; the program, the Windows resource, the exe name and both build scripts read it from there.
 
@@ -41,16 +42,24 @@ Run with no arguments to print the built-in help.
 
 | Option | Description |
 | --- | --- |
-| `-analyze` | print an OFMD report as JSON |
+| `-analyze` | show the 3D planes and their depth settings |
+| `-json` | print machine-readable JSON for analysis or raw video depth edits |
 | `-dump-sei` | dump the first OFMD SEI NAL |
-| `-report FILE` | write the analysis report to `FILE` |
+| `-report FILE` | write the analysis report as JSON to `FILE` |
 | `-show-empty` | include all-zero planes in the report |
 
-If the input contains no OFMD, a per-NAL-type histogram is printed instead.
+Human-readable output starts with the tool name, version and author. Analysis
+shows each plane's type, frame count, minimum and maximum depth, and number of
+depth changes in a table. ISO analysis also shows subtitle assignments in a
+table. If the input has no 3D planes, the analysis says so. For scripts, `-json`
+suppresses progress output and writes JSON to standard output; errors and
+warnings still go to standard error. Use `-report FILE` instead of `-json`
+to save an analysis report. For a stream without planes, the JSON report
+includes `nal_counts`. `-debug` and `-dump-sei` retain detailed diagnostics.
 
 ### Writing
 
-These patch an existing stream in place when it already contains OFMD, or insert new OFMD SEI NALs at every GOP boundary when it does not. In the latter case `-base-view <base.avc>` is required. The frame boundaries of the input are taken from its type-24 NALs, or from its AUD NALs when it holds none.
+These patch an existing stream in place when it already contains OFMD, or insert new OFMD SEI NALs before the first video slice at every GOP boundary when it does not. In the latter case `-base-view <base.avc>` is required. The frame boundaries of the input are taken from its type-24 NALs, or from its AUD NALs when it holds none.
 
 | Option | Description |
 | --- | --- |
@@ -140,6 +149,173 @@ Both formats are converted into each other, with the input path as the source an
 
 The conversion is lossless: the OFS and the JSON form of a plane hold the same data.
 
+### Blu-ray ISO input
+
+A `.iso` input is read directly at its original offsets. The image must be
+decrypted (AACS and BD+ images are refused) and seekable, which covers a local
+file as well as an SMB or NFS mount.
+
+Adding 3D planes to an ISO without existing plane data is currently unavailable.
+The tool rejects this operation without modifying the image. Existing plane
+edits remain available.
+
+| Option | Description |
+| --- | --- |
+| `-analyze` | show the selected playlist's planes and subtitle assignments |
+| `-json` | print analysis as machine-readable JSON, without progress output |
+| `-list-playlists` | list titles, playlists and durations |
+| `-dump-sei` | dump the first OFMD SEI NAL of the selected playlist |
+| `-list-subs` | list the selected playlist's subtitle tracks and their 3D planes |
+| `-playlist ID[,ID...]\|all` | select playlists (default: the probable 3D playlist) |
+| `-debug` | show additional diagnostics, including detailed subtitle fields |
+| `-report FILE` | write a JSON analysis or subtitle report to `FILE` |
+| `-show-empty` | include all-zero planes in the report |
+| `-io-stats` | print image read/write counters to standard error |
+| `-export-ofs DIR` | export the playlist's planes to `DIR/3D-Plane-NN.ofs` |
+| `-export-json PATH` | export the playlist's planes as JSON |
+| `-set-sub-plane TRACK=PLANE` | assign a PG subtitle track to a 3D plane (repeatable) |
+| `-set-default-sub TRACK[=all\|=forced]` | mark a PG subtitle track as default |
+| `-depth N -plane P` | set plane `P` to depth `N` in place |
+| `-min-depth N -max-depth N -interval N` | sweep plane `P` in place |
+| `-batch-job FILE` | apply a JSON batch job in place |
+| `-from-ofs PATH` | import an OFS file or directory in place |
+| `-from-json PATH` | import plane JSON in place |
+| `-override-depth N` | resolve an import frame-count mismatch with depth `N` |
+| `-undo` | restore the image from its `.pf-undo` journal |
+
+Without `-playlist`, every command uses the probable playlist: the first title
+in the 3D title list. `-list-playlists` shows that complete list and the reason
+for each selection; add `-debug` for additional title details. A selection
+accepts one five-digit id (or plain decimal), a comma-separated list, or `all`.
+Analysis and listing can report several playlists; exports and writes need
+exactly one and refuse a multi-playlist selection. When an image has no 3D
+playlist, the probable playlist falls back to the main playlist.
+
+```
+3dplaneforge movie.iso -analyze
+3dplaneforge movie.iso -analyze -json
+3dplaneforge movie.iso -list-playlists
+3dplaneforge movie.iso -list-subs
+3dplaneforge movie.iso -list-subs -playlist 00001 -report subs.json
+3dplaneforge movie.iso -analyze -playlist all -report all.json
+3dplaneforge movie.iso -analyze -playlist 00001,00002
+3dplaneforge movie.iso -list-subs -debug
+3dplaneforge movie.iso -export-json planes.json
+3dplaneforge movie.iso -export-ofs planes/ -playlist 00001 -fps 4 -dropframe
+3dplaneforge movie.iso -set-sub-plane 0=5
+3dplaneforge movie.iso -set-sub-plane 0=5 -set-sub-plane 1=6
+3dplaneforge movie.iso -set-sub-plane 0=5 -playlist 00001 -dry-run
+3dplaneforge movie.iso -set-default-sub 0
+3dplaneforge movie.iso -set-default-sub 1=forced -playlist 00001 -dry-run
+3dplaneforge movie.iso -plane 3 -depth 7
+3dplaneforge movie.iso -plane 5 -min-depth -5 -max-depth 5 -interval 4
+3dplaneforge movie.iso -plane 3 -depth 7 -playlist 00001 -dry-run
+3dplaneforge movie.iso -batch-job batch.json
+3dplaneforge movie.iso -from-json planes.json
+3dplaneforge movie.iso -from-ofs planes/ -plane 4,5
+3dplaneforge movie.iso -from-json planes.json -plane 4 -override-depth 7
+3dplaneforge movie.iso -undo
+```
+
+The JSON analysis report includes the OFMD frame rate as both its real value
+and the stored code, for example `"frame_rate": "23.976 (1)"`. OFS and plane
+JSON keep the numeric code, because that is what those formats store.
+
+The subtitle table comes from the playlist's `STN_table_SS` extension. Every
+PG track shows the 3D plane (`offset_sequence`) it is assigned to; TextST
+tracks are listed but carry no plane assignment. Streams that share a PID are
+one track even when several play items repeat them. By default, analyze and
+`-list-subs` show only the track number, the language name with its code
+(`English (eng)`) and the plane. `-debug` adds the PID, type, stereo, SS-plane
+and offset-sequence fields.
+
+A subtitle assignment names a track number, not a PID: `-set-sub-plane 0=5`.
+Every underlying occurrence of that track's PID is patched in each selected
+playlist, and one line is printed per changed track. The selected plane must be
+defined by both `number_of_offset_sequences` and the dependent clip's OFMD
+metadata. The playlist and its backup are patched through a sector journal, and
+a stereo PG track also updates its SS plane. `-dry-run` prints the old and new
+plane without writing. The journal is `<image>.pf-undo`; `-undo` restores every
+recorded sector and then renames the journal to `.pf-undo.done`. A missing
+backup only warns; a backup with a different size is refused. Assignment
+cannot be combined with analysis or export commands.
+
+`-set-default-sub` uses the same 0-based track numbers as `-list-subs` and
+writes the tsMuxer-compatible `SET_STREAM` navigation command immediately before
+the selected playlist's `PlayPL` command. The track must be present in the
+playlist's first play item. The mode defaults to `all`, which enables all
+presentation-graphics elements; `=forced` selects forced elements only. The edit
+replaces the last existing `SET_STREAM` command before `PlayPL`, keeping its
+audio selector, or replaces a harmless no-blank command when there is none. It
+patches one 12-byte command in `BDMV/MovieObject.bdmv` and in the backup, so the
+image size does not change. The same journal and `-undo` path applies; a missing
+backup only warns. Default selection needs exactly one playlist and cannot be
+combined with analysis, export, depth, sweep, batch or import commands.
+
+Depth editing rewrites the depth bytes of one 3D plane in its OFMD SEI
+messages. `-depth N` fills the plane with one value; `-min-depth`,
+`-max-depth` and `-interval` sweep through the range in interval-sized runs and
+reverse at each end, skipping depth 0. The edit uses the explicit playlist or
+the probable playlist and applies `-plane` to that playlist. When the target plane
+is already defined, only depth bytes change: the OFMD block, the SEI lengths and
+the image size stay the same. A target plane above the playlist's current plane
+count grows the OFMD layout: the dependent view and SSIF are rebuilt, the image
+is extended, and every OFMD message and playlist plane count is raised together.
+A playlist without OFMD is rejected.
+`-fps`, `-dropframe` and an output path do not apply. Depth 0 marks an empty
+plane and is rejected unless `-force` writes it as +1. `-dry-run` reports the
+affected messages, frames and bytes without writing; a real edit uses the same
+journal and `-undo` path as a subtitle assignment.
+
+Large writes stage changed sectors in a temporary file before committing them.
+The temporary file can require twice the changed-sector size, in addition to
+the undo journal; insufficient temporary storage causes the write to fail.
+
+When the metadata partition has to grow, 3DPlaneForge relocates the complete
+metadata file into one new contiguous extent and writes its mirror immediately
+after it. Both metadata file entries, the mapping and free ranges, the logical
+volume integrity size table and both volume descriptor copies are updated in the
+same journaled operation, and the anchors stay outside the partition. Keeping
+all metadata in one extent matters because some readers map only the first
+metadata extent. Rebuilding the dependent view reuses its existing extents:
+every old chunk boundary is kept, the rebuilt chunks overwrite the old data in
+place, and only the small tail that no longer fits is appended. New OFMD data
+therefore grows the image by roughly the inserted bytes plus the relocated
+metadata and anchors, not by the size of the whole dependent view.
+
+A batch job applies several fixed-depth or sweep entries in one pass. The
+existing JSON batch format is used, for example:
+
+```json
+[
+  { "type": "static", "plane": 3, "depth": 7 },
+  { "type": "sweep", "plane": 5, "min-depth": -5, "max-depth": 5, "interval": 4 }
+]
+```
+
+An import loads OFS or plane JSON into the image without writing a new stream.
+Without `-plane`, each loaded plane keeps its file plane id. One `-plane` value
+is the base of a consecutive range; a plane list must name exactly as many
+targets as there are loaded planes. Imported depths must match the playlist's
+total frame count: a mismatch is refused unless `-override-depth D` is given,
+which pads a short plane with `D` or fills a long plane entirely with `D`. A
+frame rate that differs from the OFMD frame rate only warns. Imports and batch
+jobs use the explicit playlist or the main playlist and follow the same rules as
+`-depth`: an existing plane is patched in place, a higher plane grows the
+layout, and a playlist without OFMD is rejected. `-dry-run`
+reports the change without writing, and the journal and `-undo` work as
+described above.
+
+Plane indexes and plane counts stop at 32 (planes 0..31). Requests for plane 32
+or above are refused for depth, sweep, batch, import and subtitle assignment
+before the image is read or written. Growth rebuilds only the dependent view,
+and the rebuilt chunks are written back into the view's old extents.
+Only overflow past the old last chunk is appended, so the first write of this
+kind still takes as long as reading and rewriting that view but no longer
+duplicates it. Unchanged sectors are not journaled. `-undo` restores every
+recorded sector and truncates the image back to the size recorded when the
+journal was created.
+
 ### File formats
 
 Plane JSON holds the same information as an OFS file, with the per-frame depths run-length encoded into segments. A path ending in `.json` names one file that holds every plane; any other path names a directory that holds one `3D-Plane-NN.json` file per plane.
@@ -178,32 +354,13 @@ The frame rate and drop-frame flag of the file are the defaults of its planes; a
 A progress line is printed while analyzing, writing or exporting:
 
 ```
-write out.mvc:  63% [#####-------]  9.1 GiB / 14.4 GiB  142 MiB/s
+Analyzing:  63% [###############---------] 9.1 GB / 14.4 GB  142.0 MB/s
 ```
 
-It is written to standard error and can be turned off with `-quiet`. `-h`/`-help` prints the built-in help and `-V`/`-version` prints the version.
-
-## Test suite
-
-`test_suite.py` runs every test scenario against one input file and reports the result of each. The input type is detected automatically:
-
-* An MVC stream that already contains offset-metadata: the export, conversion, import and depth-0 scenarios run.
-* An MVC stream without offset-metadata: the scenarios that create planes from scratch run. A base view is required; the input is used as its own base view when it contains one, otherwise one is looked for next to it.
-
-```
-python test_suite.py <input>
-```
-
-Before it starts, the suite shows the disk space it needs and asks for confirmation. Each scenario prints one line with its status, duration and result. A text report, `<input>_report.txt`, is written next to the input, and the test outputs go to `<input>_test-outputs` by default.
-
-| Argument | Description |
-| --- | --- |
-| `--exe PATH` | binary to test (default: the newest `3DPlaneForge_*.exe` or `3dplaneforge` next to the script) |
-| `--results DIR` | folder for the test outputs (default: `<input>_test-outputs` next to the input) |
-| `--cleanup` | delete test outputs as the run proceeds, to save disk space |
-| `--fast` | skip scenarios that write a full copy of the stream |
-| `--json` | also write `<input>_report.json` |
-| `--force` | start without asking for confirmation |
+For ISO analysis, one indicator covers all unique clips in the selected
+playlists. Progress is written to standard error and can be turned off with
+`-quiet` or `-json`. `-h`/`-help` prints the built-in help and `-V`/`-version`
+prints the version.
 
 ## Frame-count mismatch behaviour
 
@@ -227,6 +384,11 @@ A plane is written only when its frame count matches the MVC stream.
 | --- | --- |
 | `src/pf.h` | shared types and declarations |
 | `src/annexb.c` | Annex-B reader, RBSP/EBSP conversion |
+| `src/pfio.c` | 64-bit image I/O, sector cache, undo journal |
+| `src/udf.c` | UDF 2.50/2.60 reader |
+| `src/bdmv.c` | MPLS/CLPI parsing, playlists and subtitle tables |
+| `src/m2ts.c` | M2TS source-packet demuxer and span mapping |
+| `src/isofs.c` | ISO commands: analyze, dump, list-playlists, list-subs, export, subtitle, depth, batch and import edits |
 | `src/ofmd.c` | OFMD parsing/construction and SEI wrapping |
 | `src/ofs.c` | OFS file reader/writer |
 | `src/mvc.c` | scan, writers, plane sources, export/import |
@@ -236,7 +398,6 @@ A plane is written only when its frame count matches the MVC stream.
 | `src/main.c` | command-line interface and JSON batch parsing |
 | `src/version.h` | the version number (single source) |
 | `src/version.rc` | Windows `VERSIONINFO` resource |
-| `test_suite.py` | end-to-end test suite |
 
 ## Credits
 

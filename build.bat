@@ -27,7 +27,8 @@ if errorlevel 1 (
 )
 "%CC%" -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v%VER%.exe ^
     src\annexb.c src\ofmd.c src\ofs.c src\mvc.c src\progress.c src\jval.c ^
-    src\pjson.c src\main.c src\version_rc.o
+    src\pjson.c src\pfio.c src\udf.c src\bdmv.c src\m2ts.c src\tswrite.c ^
+    src\isofs.c src\main.c src\version_rc.o
 if errorlevel 1 (
     echo Build failed.
     exit /b 1
