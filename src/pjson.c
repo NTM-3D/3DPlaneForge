@@ -242,9 +242,9 @@ static int parse_planes(PlaneSet *s, const Jv *root, const char *path)
             }
             p.plane_id = (int)v;
         }
-        if (p.plane_id < 0 || p.plane_id >= MAX_PLANES) {
+        if (p.plane_id < 0 || p.plane_id >= MAX_PLANE_COUNT) {
             pf_warn("'%s': plane id %d is out of range 0..%d",
-                    path, p.plane_id, MAX_PLANES - 1);
+                    path, p.plane_id, MAX_PLANE_COUNT - 1);
             return -1;
         }
         p.frame_rate = file_fr >= 0 ? file_fr : s->frame_rate;
