@@ -1,6 +1,6 @@
 # 3DPlaneForge
 
-3DPlaneForge reads, analyses and writes 3D-plane offset-metadata (`OFMD`) in raw MVC streams extracted from 3D Blu-rays, and interchanges that metadata with OFS 3D-Plane files and with plane JSON files.
+3DPlaneForge reads, analyses and writes 3D-plane offset-metadata (`OFMD`) in decrypted 3D Blu-ray ISO images and in raw MVC streams extracted from them, and interchanges that metadata with OFS 3D-Plane files and with plane JSON files.
 
 ## Building
 
@@ -20,13 +20,13 @@ or manually:
 
 ```
 windres src/version.rc -O coff -o src/version_rc.o
-gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.3.exe \
+gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.4.exe \
     src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c \
     src/pjson.c src/pfio.c src/udf.c src/bdmv.c src/m2ts.c src/tswrite.c \
     src/isofs.c src/main.c src/version_rc.o
 ```
 
-On Windows the result is `3DPlaneForge_v0.3.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
+On Windows the result is `3DPlaneForge_v0.4.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
 
 The version is set only in `src/version.h`; the program, the Windows resource, the exe name and both build scripts read it from there.
 
@@ -43,7 +43,7 @@ Run with no arguments to print the built-in help.
 | Option | Description |
 | --- | --- |
 | `-analyze` | show the 3D planes and their depth settings |
-| `-json` | print machine-readable JSON for analysis or raw video depth edits |
+| `-json` | print machine-readable JSON for analysis, lists, undo or depth edits |
 | `-dump-sei` | dump the first OFMD SEI NAL |
 | `-report FILE` | write the analysis report as JSON to `FILE` |
 | `-show-empty` | include all-zero planes in the report |
@@ -155,14 +155,16 @@ A `.iso` input is read directly at its original offsets. The image must be
 decrypted (AACS and BD+ images are refused) and seekable, which covers a local
 file as well as an SMB or NFS mount.
 
-Adding 3D planes to an ISO without existing plane data is currently unavailable.
-The tool rejects this operation without modifying the image. Existing plane
-edits remain available.
+3D planes can be edited, and also added to an ISO that has none. Adding planes
+rebuilds the 3D video on the disc; [TECHNICAL.md](TECHNICAL.md) explains what a
+player needs and how the tool writes it. For subtitles in depth, also assign the
+subtitle track to a plane with `-set-sub-plane`.
 
 | Option | Description |
 | --- | --- |
 | `-analyze` | show the selected playlist's planes and subtitle assignments |
-| `-json` | print analysis as machine-readable JSON, without progress output |
+| `-verify` | check the 3D planes and their indexes without changing the image |
+| `-json` | print the result as JSON: analysis, lists, `-verify`, edits, imports and `-undo` |
 | `-list-playlists` | list titles, playlists and durations |
 | `-dump-sei` | dump the first OFMD SEI NAL of the selected playlist |
 | `-list-subs` | list the selected playlist's subtitle tracks and their 3D planes |
@@ -170,25 +172,33 @@ edits remain available.
 | `-debug` | show additional diagnostics, including detailed subtitle fields |
 | `-report FILE` | write a JSON analysis or subtitle report to `FILE` |
 | `-show-empty` | include all-zero planes in the report |
+| `-full-scan` | read whole 3D streams instead of their entry points |
 | `-io-stats` | print image read/write counters to standard error |
 | `-export-ofs DIR` | export the playlist's planes to `DIR/3D-Plane-NN.ofs` |
 | `-export-json PATH` | export the playlist's planes as JSON |
 | `-set-sub-plane TRACK=PLANE` | assign a PG subtitle track to a 3D plane (repeatable) |
 | `-set-default-sub TRACK[=all\|=forced]` | mark a PG subtitle track as default |
-| `-depth N -plane P` | set plane `P` to depth `N` in place |
-| `-min-depth N -max-depth N -interval N` | sweep plane `P` in place |
+| `-depth N -plane P` | set plane(s) `P` to depth `N` in place |
+| `-min-depth N -max-depth N -interval N -plane P` | sweep plane(s) `P` in place |
+| `-adjust-depth N -plane P` | add `N` to the existing depths of plane(s) `P` |
+| `-clear-plane -plane P` | empty plane(s) `P` |
+| `-copy-plane N -plane P` | copy plane `N` onto plane(s) `P` |
+| `-range START-END` | limit one of the five edits above to some frames or a time span |
 | `-batch-job FILE` | apply a JSON batch job in place |
 | `-from-ofs PATH` | import an OFS file or directory in place |
 | `-from-json PATH` | import plane JSON in place |
 | `-override-depth N` | resolve an import frame-count mismatch with depth `N` |
+| `-dry-run` | show what an edit or `-undo` would do, without writing |
+| `-no-undo` | change the image without writing an undo file; use it only on a copy |
 | `-undo` | restore the image from its `.pf-undo` journal |
 
 Without `-playlist`, every command uses the probable playlist: the first title
 in the 3D title list. `-list-playlists` shows that complete list and the reason
 for each selection; add `-debug` for additional title details. A selection
 accepts one five-digit id (or plain decimal), a comma-separated list, or `all`.
-Analysis and listing can report several playlists; exports and writes need
-exactly one and refuse a multi-playlist selection. When an image has no 3D
+Analysis, listing, `-verify`, depth edits and batch jobs accept several
+playlists; exports, imports, `-range` and `-set-default-sub` need exactly one.
+For edits, `all` means every playlist that has 3D planes. When an image has no 3D
 playlist, the probable playlist falls back to the main playlist.
 
 ```
@@ -214,6 +224,11 @@ playlist, the probable playlist falls back to the main playlist.
 3dplaneforge movie.iso -from-json planes.json
 3dplaneforge movie.iso -from-ofs planes/ -plane 4,5
 3dplaneforge movie.iso -from-json planes.json -plane 4 -override-depth 7
+3dplaneforge movie.iso -plane 0-3 -adjust-depth -2 -playlist all
+3dplaneforge movie.iso -plane 5 -copy-plane 0
+3dplaneforge movie.iso -plane 3 -depth 9 -range 0:10:00-0:12:30
+3dplaneforge movie.iso -verify
+3dplaneforge movie.iso -undo -dry-run
 3dplaneforge movie.iso -undo
 ```
 
@@ -236,7 +251,8 @@ defined by both `number_of_offset_sequences` and the dependent clip's OFMD
 metadata. The playlist and its backup are patched through a sector journal, and
 a stereo PG track also updates its SS plane. `-dry-run` prints the old and new
 plane without writing. The journal is `<image>.pf-undo`; `-undo` restores every
-recorded sector and then renames the journal to `.pf-undo.done`. A missing
+recorded sector and then renames the journal to `.pf-undo.done`. The journal
+identifies its image, and `-undo` refuses a different one. A missing
 backup only warns; a backup with a different size is refused. Assignment
 cannot be combined with analysis or export commands.
 
@@ -252,16 +268,43 @@ image size does not change. The same journal and `-undo` path applies; a missing
 backup only warns. Default selection needs exactly one playlist and cannot be
 combined with analysis, export, depth, sweep, batch or import commands.
 
-Depth editing rewrites the depth bytes of one 3D plane in its OFMD SEI
-messages. `-depth N` fills the plane with one value; `-min-depth`,
+To read planes, the tool uses the disc's own index: it reads only the start of
+every group of pictures (GOP), a few percent of the 3D stream. The time stamps
+there prove that no plane message was missed. A stretch that the index leaves
+out is read completely. If the index is absent or mostly wrong, or with `-full-scan`, the whole stream is read.
+
+Depth editing rewrites the depth bytes of 3D planes in their OFMD SEI
+messages. `P` is one plane or a list such as `0-3,7`. `-depth N` fills the plane with one value; `-min-depth`,
 `-max-depth` and `-interval` sweep through the range in interval-sized runs and
 reverse at each end, skipping depth 0. The edit uses the explicit playlist or
 the probable playlist and applies `-plane` to that playlist. When the target plane
-is already defined, only depth bytes change: the OFMD block, the SEI lengths and
-the image size stay the same. A target plane above the playlist's current plane
-count grows the OFMD layout: the dependent view and SSIF are rebuilt, the image
-is extended, and every OFMD message and playlist plane count is raised together.
-A playlist without OFMD is rejected.
+is already defined, only depth bytes change: the OFMD block and the image size
+stay the same. A target plane above the current plane count grows the OFMD
+layout to all 32 planes at once, so later additions are quick in-place edits:
+the dependent view and SSIF are rebuilt, the image is extended, and every OFMD
+message is raised together with the plane count of every playlist that plays the
+clip. A clip shared by several selected playlists is changed once, and the tool
+names other playlists that play an edited clip.
+
+`-adjust-depth` moves existing depths. Empty frames stay empty, a depth never
+becomes 0 (it stops at 1 or -1), and depths are held at -127..127 with a
+warning. `-range` takes frame numbers from 0, both ends included (`100-250`),
+or times from the start of the playlist's 3D video, without the end itself
+(`0:01:00-0:02:30.5`). Leave out the end to continue to the last frame
+(`5000-`).
+
+`-verify` reports damaged plane messages, changing plane counts, an index that
+does not match the planes, subtitles on missing planes, 3D data
+stored more than 500 ms after its base video, plane messages without priority
+packets, scattered 3D video, 3D video cut inside a chunk, an unexpected frame rate code, and a differing
+backup playlist. It exits with 1 when it finds an error; warnings alone exit with 0.
+With `-full-scan` it also compares the index with the complete stream.
+
+`-verify` only reports. To fix the layout of a disc, use 3D Blu-ray ISO Repair.
+
+A playlist without 3D planes gets 32 of them when a depth, batch or import
+command names a plane. `-adjust-depth`, `-clear-plane`, `-copy-plane` and
+`-range` need existing planes. Subtitles must then be assigned with `-set-sub-plane`.
 `-fps`, `-dropframe` and an output path do not apply. Depth 0 marks an empty
 plane and is rejected unless `-force` writes it as +1. `-dry-run` reports the
 affected messages, frames and bytes without writing; a real edit uses the same
@@ -277,11 +320,26 @@ after it. Both metadata file entries, the mapping and free ranges, the logical
 volume integrity size table and both volume descriptor copies are updated in the
 same journaled operation, and the anchors stay outside the partition. Keeping
 all metadata in one extent matters because some readers map only the first
-metadata extent. Rebuilding the dependent view reuses its existing extents:
-every old chunk boundary is kept, the rebuilt chunks overwrite the old data in
-place, and only the small tail that no longer fits is appended. New OFMD data
-therefore grows the image by roughly the inserted bytes plus the relocated
-metadata and anchors, not by the size of the whole dependent view.
+metadata extent.
+
+Adding planes rewrites the interleaved 3D video as one unbroken run, because
+players freeze when parts of it lie elsewhere. Files behind it are moved to make
+room, so the image grows only by about the added data. Null packets fill each
+chunk to its block size, so the 3D data stays exactly beside its base video. This
+is checked before anything is written; a rebuild that would shift it is refused.
+Expect the time of copying the whole video once, and **an undo journal about as
+large as the video**. The rebuilt 3D stream is first written to the temporary
+folder, which needs room for it: about 11 GB for a 50 GB disc. Before the image is
+changed, the tool checks that its drive has room for the journal and the growth.
+
+If the undo file would be larger than 1 GiB, the tool asks before it starts:
+write it, go on without it, or cancel. Without it, writing is much faster (5
+instead of 9 minutes for a 50 GB disc) and needs only the temporary file, but the change cannot be undone and **an interrupted
+write leaves a broken image**, so use it only on a copy. `-no-undo` makes that
+choice in advance. With `-json`, or when no one can answer (scripts, redirected
+input), the undo file is always written. `-no-undo` is refused while the image
+still has an undo file from an earlier change, because that file could no longer
+restore it.
 
 A batch job applies several fixed-depth or sweep entries in one pass. The
 existing JSON batch format is used, for example:
@@ -300,19 +358,15 @@ targets as there are loaded planes. Imported depths must match the playlist's
 total frame count: a mismatch is refused unless `-override-depth D` is given,
 which pads a short plane with `D` or fills a long plane entirely with `D`. A
 frame rate that differs from the OFMD frame rate only warns. Imports and batch
-jobs use the explicit playlist or the main playlist and follow the same rules as
+jobs use the explicit playlist or the probable playlist and follow the same rules as
 `-depth`: an existing plane is patched in place, a higher plane grows the
-layout, and a playlist without OFMD is rejected. `-dry-run`
+layout, and a playlist without planes gets them. `-dry-run`
 reports the change without writing, and the journal and `-undo` work as
 described above.
 
 Plane indexes and plane counts stop at 32 (planes 0..31). Requests for plane 32
 or above are refused for depth, sweep, batch, import and subtitle assignment
-before the image is read or written. Growth rebuilds only the dependent view,
-and the rebuilt chunks are written back into the view's old extents.
-Only overflow past the old last chunk is appended, so the first write of this
-kind still takes as long as reading and rewriting that view but no longer
-duplicates it. Unchanged sectors are not journaled. `-undo` restores every
+before the image is read or written. Unchanged sectors are not journaled. `-undo` restores every
 recorded sector and truncates the image back to the size recorded when the
 journal was created.
 
@@ -385,10 +439,11 @@ A plane is written only when its frame count matches the MVC stream.
 | `src/pf.h` | shared types and declarations |
 | `src/annexb.c` | Annex-B reader, RBSP/EBSP conversion |
 | `src/pfio.c` | 64-bit image I/O, sector cache, undo journal |
-| `src/udf.c` | UDF 2.50/2.60 reader |
+| `src/udf.c` | UDF 2.50/2.60 reader and writer, making room for rebuilt video |
 | `src/bdmv.c` | MPLS/CLPI parsing, playlists and subtitle tables |
 | `src/m2ts.c` | M2TS source-packet demuxer and span mapping |
-| `src/isofs.c` | ISO commands: analyze, dump, list-playlists, list-subs, export, subtitle, depth, batch and import edits |
+| `src/tswrite.c` | rebuilding transport streams, SSIF interleaving |
+| `src/isofs.c` | ISO commands: analyze, verify, dump, list-playlists, list-subs, export, subtitle, depth, batch and import edits |
 | `src/ofmd.c` | OFMD parsing/construction and SEI wrapping |
 | `src/ofs.c` | OFS file reader/writer |
 | `src/mvc.c` | scan, writers, plane sources, export/import |

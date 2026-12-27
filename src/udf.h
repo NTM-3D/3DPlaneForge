@@ -82,6 +82,34 @@ int udf_rewrite_file(Udf *u, UdfNode *n, const PfExtent *ext, size_t count,
 int udf_append_data(Udf *u, uint64_t blocks, uint64_t *offset, char *err,
                     size_t errcap);
 
+/* Result of udf_make_room.  Free moves with free(). */
+typedef struct {
+    PfMove  *moves;             /* for pf_image_move, together with the
+                                   caller's own moves */
+    size_t   nmoves;
+    uint64_t extra;             /* image offset of the extra space */
+    uint64_t shifted;           /* bytes of large files that move along */
+    size_t   relocated;         /* runs of small files moved out of the way */
+} UdfRoom;
+
+/* Clear the image range start..start+size for the files in own, whatever lies
+ * there now: other films are shifted towards the end, small files and the UDF
+ * metadata go to the end, and the image is extended as needed.  'extra' bytes
+ * are reserved as well.  Descriptors are updated here; the caller passes the
+ * moves to pf_image_move with its own ones and rewrites its own files.
+ * Other open nodes must be refreshed with udf_node_reload.  Refuses when the
+ * own files share data with others or fixed volume structures are hit. */
+int udf_make_room(Udf *u, UdfNode *const *own, size_t nown, uint64_t start,
+                  uint64_t size, uint64_t extra, UdfRoom *out, char *err,
+                  size_t errcap);
+
+/* Longest extent the tool writes: whole aligned units of 6144 bytes, so a long
+ * stream is never cut inside one. */
+#define UDF_LONGEST_EXTENT (UINT64_C(524286) * 2048)
+
+/* Read a file entry again after its data may have moved. */
+void udf_node_reload(Udf *u, UdfNode *n);
+
 /* Allocate metadata blocks.  *ref receives the partition reference and *lbn a
  * block list that the caller frees with free().  The image is extended when the
  * metadata partition has no free blocks. */

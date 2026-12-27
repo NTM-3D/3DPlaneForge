@@ -30,7 +30,7 @@ typedef struct {
     const char *plane_spec;
 
     int analyze, dump_sei, show_empty, force, dropframe, help, version, quiet;
-    int list_subs, list_playlists, debug, io_stats, dry_run, undo, json_output;
+    int list_subs, list_playlists, debug, io_stats, dry_run, undo, json_output, full_scan, verify, no_undo;
 
     int have_plane,   plane, plane_is_list;
     int have_depth,   depth;
@@ -39,6 +39,8 @@ typedef struct {
     int have_interval, interval;
     int have_fps,     fps;
     int have_override, override_depth;
+    int have_adjust, adjust, clear_plane, have_copy, copy_from;
+    const char *range;
 } Options;
 
 static const char *USAGE =
@@ -49,7 +51,7 @@ static const char *USAGE =
 "\n"
 "analysis:\n"
 "  -analyze                 show 3D planes and their depth settings\n"
-"  -json                    print machine-readable JSON for analysis or raw edits\n"
+"  -json                    print machine-readable JSON for analysis, lists or edits\n"
 "  -dump-sei                show detailed 3D metadata for troubleshooting\n"
 "  -list-subs               list subtitle tracks and their 3D planes\n"
 "  -list-playlists          list every playlist with runtime and title notes\n"
@@ -60,15 +62,22 @@ static const char *USAGE =
 "  -set-default-sub TRACK[=all|=forced]\n"
 "                           mark a subtitle track as default in the playlist\n"
 "  -debug                   show detailed diagnostics\n"
+"  -verify                  check the 3D planes of an ISO without changing it\n"
+"  -no-undo                 do not write an undo file; use only on a copy\n"
 "  -undo                    restore an image from its .pf-undo journal\n"
 "\n"
 "writing:\n"
 "  -base-view FILE          base video (needed to add planes to a raw stream)\n"
-"  -plane N                 plane index 0..31\n"
+"  -plane N                 plane index 0..31; ISO edits also take 0-3,7\n"
 "  -depth N                 fixed depth -127..127 (0 is not valid)\n"
 "  -min-depth N             sweep minimum depth -127..127 (0 is not valid)\n"
 "  -max-depth N             sweep maximum depth -127..127 (0 is not valid)\n"
 "  -interval N              sweep hold interval (>0; 1 updates every frame)\n"
+"  -adjust-depth N          ISO: add N to the existing depths of the plane(s)\n"
+"  -clear-plane             ISO: empty the plane(s) given with -plane\n"
+"  -copy-plane N            ISO: copy plane N onto the plane(s) given with -plane\n"
+"  -range START-END         ISO: change only these frames (100-250) or this\n"
+"                           time span (0:01:00-0:02:30.5)\n"
 "  -batch-job FILE          JSON batch job (array of entries)\n"
 "  -force                   overwrite the output file; also allow depth 0\n"
 "\n"
@@ -93,6 +102,7 @@ static const char *USAGE =
 "\n"
 "misc:\n"
 "  -io-stats                print image I/O counters to stderr\n"
+"  -full-scan               read whole 3D streams instead of their entry points\n"
 "  -dry-run                 validate without writing\n"
 "  -quiet                   suppress progress output\n"
 "  -h, -help                show this help\n"
@@ -106,6 +116,17 @@ static int file_exists(const char *path)
     FILE *f = fopen(path, "rb");
     if (f) { fclose(f); return 1; }
     return 0;
+}
+
+/* A raw write never replaces its own input, and replaces another file only
+ * with -force. */
+static void check_output(const Options *o)
+{
+    if (pf_same_file(o->input, o->output) ||
+        (o->base_view && pf_same_file(o->base_view, o->output)))
+        pf_fatal("the output must not be the input file: %s", o->output);
+    if (file_exists(o->output) && !o->force)
+        pf_fatal("output exists: %s (use -force)", o->output);
 }
 
 static long parse_int(const char *s, const char *what)
@@ -339,8 +360,6 @@ static int cmd_set(const Options *o)
     if (o->depth < -MAX_OFFSET || o->depth > MAX_OFFSET)
         pf_fatal("depth must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
     int depth = pf_depth_value(o->depth, o->force, "-depth");
-    if (file_exists(o->output) && !o->force)
-        pf_fatal("output exists: %s (use -force)", o->output);
 
     PlaneSource *sources[MAX_PLANES];
     memset(sources, 0, sizeof(sources));
@@ -387,8 +406,6 @@ static int cmd_sweep(const Options *o)
         pf_fatal("min depth %d is above max depth %d", min_depth, max_depth);
     if (o->interval <= 0)
         pf_fatal("interval must be > 0");
-    if (file_exists(o->output) && !o->force)
-        pf_fatal("output exists: %s (use -force)", o->output);
 
     ScanResult sr;
     pf_scan(o->input, &sr);
@@ -537,8 +554,6 @@ static int cmd_batch(const Options *o)
     int n = 0;
     parse_batch(o->batch_job, ents, &n, o->force);
 
-    if (file_exists(o->output) && !o->force)
-        pf_fatal("output exists: %s (use -force)", o->output);
 
     ScanResult sr;
     pf_scan(o->input, &sr);
@@ -610,7 +625,8 @@ static int takes_value(const char *name)
         "report", "base-view", "batch-job", "plane", "depth",
         "min-depth", "max-depth", "interval", "export-ofs", "fps",
         "from-ofs", "override-depth", "export-json", "from-json",
-        "playlist", "set-sub-plane", "set-default-sub", NULL
+        "playlist", "set-sub-plane", "set-default-sub", "adjust-depth",
+        "copy-plane", "range", NULL
     };
     for (int i = 0; with_val[i]; i++)
         if (strcmp(name, with_val[i]) == 0) return 1;
@@ -687,8 +703,11 @@ int main(int argc, char **argv)
             else if (strcmp(name, "debug") == 0)       o.debug = 1;
             else if (strcmp(name, "show-empty") == 0)  o.show_empty = 1;
             else if (strcmp(name, "io-stats") == 0)    o.io_stats = 1;
+            else if (strcmp(name, "full-scan") == 0)   o.full_scan = 1;
             else if (strcmp(name, "dry-run") == 0)     o.dry_run = 1;
+            else if (strcmp(name, "verify") == 0)      o.verify = 1;
             else if (strcmp(name, "undo") == 0)        o.undo = 1;
+            else if (strcmp(name, "no-undo") == 0)     o.no_undo = 1;
             else if (strcmp(name, "force") == 0)       o.force = 1;
             else if (strcmp(name, "dropframe") == 0)   o.dropframe = 1;
             else if (strcmp(name, "quiet") == 0)       o.quiet = 1;
@@ -720,6 +739,10 @@ int main(int argc, char **argv)
             else if (strcmp(name, "min-depth") == 0)   { o.min_depth = (int)parse_int(val, "-min-depth"); o.have_min = 1; }
             else if (strcmp(name, "max-depth") == 0)   { o.max_depth = (int)parse_int(val, "-max-depth"); o.have_max = 1; }
             else if (strcmp(name, "interval") == 0)    { o.interval = (int)parse_int(val, "-interval"); o.have_interval = 1; }
+            else if (strcmp(name, "adjust-depth") == 0) { o.adjust = (int)parse_int(val, "-adjust-depth"); o.have_adjust = 1; }
+            else if (strcmp(name, "copy-plane") == 0)  { o.copy_from = (int)parse_int(val, "-copy-plane"); o.have_copy = 1; }
+            else if (strcmp(name, "clear-plane") == 0) o.clear_plane = 1;
+            else if (strcmp(name, "range") == 0)       o.range = val;
             else if (strcmp(name, "fps") == 0)         { o.fps = (int)parse_int(val, "-fps"); o.have_fps = 1; }
             else if (strcmp(name, "override-depth") == 0) { o.override_depth = (int)parse_int(val, "-override-depth"); o.have_override = 1; }
             else pf_fatal("unknown option: %s", a);
@@ -732,7 +755,7 @@ int main(int argc, char **argv)
     pf_quiet = o.quiet || o.json_output;
 
     if (o.json_output && (o.version || o.help))
-        pf_fatal("-json is available for analysis and raw video depth edits");
+        pf_fatal("-json is available for analysis, lists, undo and edits");
     if (o.version) return 0;
     if (o.help)    { fputs(USAGE, stdout); return 0; }
 
@@ -745,24 +768,41 @@ int main(int argc, char **argv)
     if (o.json_output && o.report)
         pf_fatal("-json cannot be combined with -report; use either console JSON or a report file");
     if (o.json_output &&
-        (o.dump_sei || o.list_subs || o.list_playlists || o.undo ||
-         o.export_ofs || o.export_json || o.from_ofs || o.from_json ||
+        (o.dump_sei || o.export_ofs || o.export_json ||
+         (!pf_path_has_ext(o.input, ".iso") && (o.from_ofs || o.from_json)) ||
          o.ofs_to_json || o.json_to_ofs ||
-         (pf_path_has_ext(o.input, ".iso") && !o.analyze) ||
-         (!o.analyze && !o.have_depth && !o.have_min && !o.have_max &&
+         (!pf_path_has_ext(o.input, ".iso") && !o.analyze && !o.have_depth && !o.have_min && !o.have_max &&
           !o.have_interval && !o.batch_job)))
-        pf_fatal("-json is available for analysis and raw video depth edits");
+        pf_fatal("-json is available for analysis, lists, undo and edits");
+
+    if (o.no_undo && (o.undo || !pf_path_has_ext(o.input, ".iso")))
+        pf_fatal("-no-undo is for changes to a Blu-ray ISO");
 
     if (o.undo) {
         if (!pf_path_has_ext(o.input, ".iso"))
             pf_fatal("-undo requires a Blu-ray ISO input");
-        if (o.analyze || o.dump_sei || o.list_subs || o.list_playlists ||
-            o.export_ofs || o.export_json || o.nsub_plane ||
+        if (o.analyze || o.verify || o.dump_sei || o.list_subs ||
+            o.list_playlists || o.export_ofs || o.export_json || o.nsub_plane ||
             o.set_default_sub || o.have_depth ||
             o.have_min || o.have_max || o.have_interval || o.batch_job ||
-            o.from_ofs || o.from_json)
+            o.from_ofs || o.from_json || o.have_adjust || o.clear_plane ||
+            o.have_copy)
             pf_fatal("-undo cannot be combined with other operations");
-        return pf_image_undo(o.input) == 0 ? 0 : 1;
+        if (o.json_output) {
+            uint32_t sectors = 0;
+            uint64_t size = 0;
+            if (pf_image_undo_quiet(o.input, o.dry_run, &sectors, &size) != 0)
+                return 1;
+            printf("{\n  \"input\": ");
+            jstr(stdout, o.input);
+            printf(",\n  \"operation\": \"undo\",\n  \"dry_run\": %s,\n"
+                   "  \"sectors\": %lu,\n  \"original_size\": %llu\n}\n",
+                   o.dry_run ? "true" : "false", (unsigned long)sectors,
+                   (unsigned long long)size);
+            return 0;
+        }
+        return (o.dry_run ? pf_image_undo_preview(o.input)
+                          : pf_image_undo(o.input)) == 0 ? 0 : 1;
     }
 
     if (pf_path_has_ext(o.input, ".iso")) {
@@ -773,12 +813,41 @@ int main(int argc, char **argv)
         int is_sweep = o.have_min || o.have_max || o.have_interval;
         int is_batch = o.batch_job != NULL;
         int is_import = o.from_ofs != NULL || o.from_json != NULL;
+        int nchange = !!o.have_adjust + !!o.clear_plane + !!o.have_copy;
         int is_write = is_sub || is_default_sub || is_depth || is_sweep ||
-                       is_batch || is_import;
+                       is_batch || is_import || nchange;
 
-        if (!(o.analyze || o.dump_sei || o.list_subs || o.list_playlists ||
+        if (o.base_view)
+            pf_fatal("-base-view is for raw streams; an ISO contains its own "
+                     "base video");
+        if (o.ofs_to_json || o.json_to_ofs)
+            pf_fatal("-ofs-to-json and -json-to-ofs do not take an ISO; use "
+                     "-export-json or -export-ofs");
+        if (nchange > 1 ||
+            (nchange && (is_sub || is_default_sub || is_depth || is_sweep ||
+                         is_batch || is_import)))
+            pf_fatal("-adjust-depth, -clear-plane and -copy-plane cannot be "
+                     "combined with each other or with other edits");
+        if (o.range && !(nchange || is_depth || is_sweep))
+            pf_fatal("-range applies to -depth, sweep options, -adjust-depth, "
+                     "-clear-plane and -copy-plane");
+        if (is_write && o.report)
+            pf_fatal("-report applies to analysis and lists; use -json for "
+                     "the result of an edit");
+        if (!is_write && o.output)
+            pf_fatal("unexpected argument '%s'; analysis and export of an ISO "
+                     "take no output path", o.output);
+        if (!is_export && !is_write && (o.have_fps || o.dropframe))
+            pf_fatal("-fps/-dropframe apply to export only");
+
+        if (o.verify && (o.analyze || o.dump_sei || o.list_subs ||
+                         o.list_playlists || is_export || is_write || o.report))
+            pf_fatal("-verify cannot be combined with other operations");
+        if (o.no_undo && !is_write)
+            pf_fatal("-no-undo needs an operation that changes the ISO");
+        if (!(o.analyze || o.verify || o.dump_sei || o.list_subs || o.list_playlists ||
               is_export || is_write))
-            pf_fatal("ISO input requires -analyze, -dump-sei, -list-subs, "
+            pf_fatal("ISO input requires -analyze, -verify, -dump-sei, -list-subs, "
                      "-list-playlists, -set-sub-plane, -set-default-sub, "
                      "-depth, sweep options, -export-ofs or -export-json");
 
@@ -808,14 +877,15 @@ int main(int argc, char **argv)
         if (is_batch && (o.have_plane || o.have_depth || is_sweep))
             pf_fatal("-batch-job cannot be combined with manual plane/sweep options");
 
-        if (is_depth || is_sweep) {
-            if (!o.have_plane)
-                pf_fatal("-plane required with -depth or sweep options");
-            if (o.plane_is_list)
-                pf_fatal("-plane must be a single index for an ISO depth edit");
-            if (o.plane < 0 || o.plane >= MAX_PLANE_COUNT)
-                pf_fatal("plane must be 0..%d", MAX_PLANE_COUNT - 1);
-        }
+        if ((is_depth || is_sweep || nchange) && !o.have_plane)
+            pf_fatal("-plane required with -depth, sweep options, "
+                     "-adjust-depth, -clear-plane or -copy-plane");
+        if (o.have_adjust && (o.adjust == 0 || o.adjust < -2 * MAX_OFFSET ||
+                              o.adjust > 2 * MAX_OFFSET))
+            pf_fatal("-adjust-depth must be -%d..%d and not 0",
+                     2 * MAX_OFFSET, 2 * MAX_OFFSET);
+        if (o.have_copy && (o.copy_from < 0 || o.copy_from >= MAX_PLANE_COUNT))
+            pf_fatal("-copy-plane must be 0..%d", MAX_PLANE_COUNT - 1);
         if (is_depth) {
             if (o.depth < -MAX_OFFSET || o.depth > MAX_OFFSET)
                 pf_fatal("depth must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
@@ -850,8 +920,15 @@ int main(int argc, char **argv)
 
         int targets[MAX_PLANES];
         int ntargets = 0;
-        if (is_import && o.have_plane)
+        if ((is_import || is_depth || is_sweep || nchange) && o.have_plane)
             ntargets = parse_plane_spec(o.plane_spec, targets, MAX_PLANE_COUNT);
+        for (int i = 0; i < ntargets; i++) {
+            for (int k = 0; k < i; k++)
+                if (targets[k] == targets[i])
+                    pf_fatal("plane %d is listed twice", targets[i]);
+            if (o.have_copy && targets[i] == o.copy_from)
+                pf_fatal("plane %d cannot be copied onto itself", targets[i]);
+        }
 
         IsoPlaneSpec specs[MAX_PLANES];
         int nspec = 0;
@@ -879,6 +956,8 @@ int main(int argc, char **argv)
         req.nsub_plane = o.nsub_plane;
         req.set_default_sub = o.set_default_sub;
         req.analyze = o.analyze;
+        req.verify = o.verify;
+        req.no_undo = o.no_undo;
         req.json_output = o.json_output;
         req.dump_sei = o.dump_sei;
         req.list_subs = o.list_subs;
@@ -886,10 +965,17 @@ int main(int argc, char **argv)
         req.debug = o.debug;
         req.show_empty = o.show_empty;
         req.io_stats = o.io_stats;
+        req.full_scan = o.full_scan;
         req.dry_run = o.dry_run;
         req.have_fps = o.have_fps;
         req.fps = o.fps;
         req.drop_frame = o.dropframe;
+        req.have_adjust = o.have_adjust;
+        req.adjust = o.adjust;
+        req.clear_plane = o.clear_plane;
+        req.have_copy = o.have_copy;
+        req.copy_from = o.copy_from;
+        req.range = o.range;
         req.have_plane = o.have_plane;
         req.plane = o.plane;
         req.have_depth = is_depth;
@@ -925,8 +1011,15 @@ int main(int argc, char **argv)
         pf_fatal("-list-playlists requires a Blu-ray ISO input");
     if (o.playlist)
         pf_fatal("-playlist requires a Blu-ray ISO input");
+    if (o.have_adjust || o.clear_plane || o.have_copy || o.range)
+        pf_fatal("-adjust-depth, -clear-plane, -copy-plane and -range require "
+                 "a Blu-ray ISO input");
+    if (o.verify)
+        pf_fatal("-verify requires a Blu-ray ISO input");
     if (o.dry_run)
         pf_fatal("-dry-run requires a Blu-ray ISO input");
+    if (o.full_scan)
+        pf_fatal("-full-scan requires a Blu-ray ISO input");
     if (o.io_stats)
         pf_fatal("-io-stats requires a Blu-ray ISO input");
 
@@ -978,6 +1071,7 @@ int main(int argc, char **argv)
     if (o.from_ofs || o.from_json) {
         if (!o.output)
             pf_fatal("output file required with -from-ofs/-from-json");
+        check_output(&o);
         if (o.have_override &&
             (o.override_depth < -MAX_OFFSET || o.override_depth > MAX_OFFSET))
             pf_fatal("-override-depth must be -%d..%d", MAX_OFFSET, MAX_OFFSET);
@@ -1003,6 +1097,7 @@ int main(int argc, char **argv)
 
     if (!o.output)
         pf_fatal("output file required (try -help)");
+    check_output(&o);
 
     if (o.batch_job) {
         if (o.have_plane || o.have_depth || o.have_min || o.have_max || o.have_interval)

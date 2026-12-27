@@ -214,6 +214,8 @@ static int parse_program(StreamVec *vec, const uint8_t *d, size_t n, size_t off)
                 stream.category = classify_coding(stream.coding_type);
                 stream_language(stream.language, d + pos + 4, coding_len - 1,
                                 stream.coding_type);
+                if (stream.category == BDMV_STREAM_VIDEO && coding_len > 1)
+                    stream.frame_rate = d[pos + 4] & 0x0f;
             } else {
                 stream.category = BDMV_STREAM_OTHER;
             }
@@ -701,6 +703,11 @@ static void parse_stn_table_ss(BdmvPlaylist *playlist, const uint8_t *d,
                 playlist->plane_count_offsets = (size_t *)xrealloc(
                     playlist->plane_count_offsets,
                     (playlist->nplane_count_offsets + 1) * sizeof(size_t));
+                playlist->plane_count_items = (size_t *)xrealloc(
+                    playlist->plane_count_items,
+                    (playlist->nplane_count_offsets + 1) * sizeof(size_t));
+                playlist->plane_count_items[playlist->nplane_count_offsets] =
+                    block;
                 playlist->plane_count_offsets[playlist->nplane_count_offsets++] =
                     p;
             }
@@ -919,6 +926,7 @@ static void free_playlist_contents(BdmvPlaylist *playlist)
     free(playlist->subs);
     free(playlist->clips);
     free(playlist->plane_count_offsets);
+    free(playlist->plane_count_items);
     free(playlist->marks_key);
 }
 
@@ -2218,6 +2226,28 @@ Bdmv *bdmv_open(Udf *udf)
 
     select_main_playlist(b);
     return b;
+}
+
+static void reload_node(Bdmv *b, UdfNode *n)
+{
+    if (n)
+        udf_node_reload(b->udf, n);
+}
+
+void bdmv_reload_nodes(Bdmv *b)
+{
+    for (size_t i = 0; i < b->nplaylists; i++) {
+        BdmvPlaylist *p = &b->playlists[i];
+        reload_node(b, p->mpls);
+        reload_node(b, p->mpls_backup);
+        for (size_t c = 0; c < p->nclips; c++) {
+            reload_node(b, p->clips[c].base_m2ts);
+            reload_node(b, p->clips[c].dependent_m2ts);
+            reload_node(b, p->clips[c].ssif);
+        }
+    }
+    for (size_t i = 0; i < b->nclips; i++)
+        reload_node(b, b->clips[i]->clpi);
 }
 
 void bdmv_close(Bdmv *b)

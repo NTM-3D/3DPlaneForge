@@ -591,11 +591,31 @@ long long pf_base_view_frames(const char *base_view_path)
     return s;
 }
 
+/* Frame rate code of the first SPS, or 0. */
+static int base_view_rate(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        pf_fatal("cannot open '%s'", path);
+    PfReader r;
+    pf_reader_init(&r, fp);
+    int rate = 0;
+    while (pf_reader_next(&r) == PF_NAL)
+        if (r.nal_type == 7) {
+            rate = pf_sps_frame_rate(r.nal, r.nal_len);
+            break;
+        }
+    pf_reader_free(&r);
+    fclose(fp);
+    return rate;
+}
+
 /* ── new-OFMD writer ───────────────────────────────────────────────── */
 
 /* Build the OFMD SEI NAL for one GOP and write it to the output stream. */
 static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
-                            long long gl, int sei_hdr_byte, WriteStats *st)
+                            long long gl, int rate, int sei_hdr_byte,
+                            WriteStats *st)
 {
     size_t body = (size_t)n_planes_new * (size_t)gl;
     uint8_t *pd = (uint8_t *)malloc(body);
@@ -607,7 +627,7 @@ static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
             pd[off + i] = s ? src_next(s) : 0x80;
     }
     size_t ofmdlen = 0;
-    uint8_t *ofmd = build_ofmd_block(n_planes_new, (int)gl, 1, 0, pd, body,
+    uint8_t *ofmd = build_ofmd_block(n_planes_new, (int)gl, rate, 0, pd, body,
                                      &ofmdlen);
     free(pd);
     size_t seilen = 0;
@@ -622,7 +642,8 @@ static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
 /* Insert the OFMD SEI before the first slice of each GOP-start access unit. */
 static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
                      WriteStats *st, long long *gops, int ngops,
-                     int n_planes_new, int sei_hdr_byte, int marker_type)
+                     int n_planes_new, int rate, int sei_hdr_byte,
+                     int marker_type)
 {
     long long *start = ngops ? (long long *)malloc(sizeof(long long) * ngops) : NULL;
     if (ngops && !start) pf_fatal("out of memory");
@@ -664,7 +685,7 @@ static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
             marker_idx++;
         } else if (pending_frames && pf_is_video_slice(r.nal_type)) {
             inject_ofmd_sei(out, sources, n_planes_new, pending_frames,
-                            sei_hdr_byte, st);
+                            rate, sei_hdr_byte, st);
             pending_frames = 0;
         }
         fwrite(r.sc, 1, r.sc_len, out);
@@ -696,23 +717,19 @@ static int write_stream_impl(const char *in_path, const char *out_path,
         sr = &local;
     }
 
-    FILE *fo = fopen(out_path, "wb");
-    if (!fo)
-        pf_fatal("cannot create '%s'", out_path);
+    FILE *fo = pf_output_open(out_path);
 
     int rc = 0;
     if (sr->has_ofmd) {
         rc = write_existing(in_path, fo, sources, st);
     } else {
         if (!base_view) {
-            fclose(fo);
             if (!pre) scan_result_free(&local);
             pf_fatal("no 3D planes found; provide the base video with -base-view");
         }
         int marker_type = NAL_TYPE24;
         if (sr->nal_counts[NAL_TYPE24] == 0) {
             if (sr->nal_counts[NAL_TYPE_AUD] == 0) {
-                fclose(fo);
                 if (!pre) scan_result_free(&local);
                 pf_fatal("no type-24 or AUD NALs found in MVC stream; cannot determine frame boundaries");
             }
@@ -730,10 +747,17 @@ static int write_stream_impl(const char *in_path, const char *out_path,
                     total, sr->nal_counts[marker_type]);
         int np = force_planes_new > 0 ? force_planes_new : DEFAULT_PLANES;
         int seihdr = sr->first_sei_hdr >= 0 ? sr->first_sei_hdr : 0x06;
-        rc = write_new(in_path, fo, sources, st, gops, nchunk, np, seihdr, marker_type);
+        int rate = base_view_rate(base_view);
+        if (!rate) {
+            pf_warn("the base video does not tell its frame rate; the planes "
+                    "are marked as 23.976 fps");
+            rate = 1;
+        }
+        rc = write_new(in_path, fo, sources, st, gops, nchunk, np, rate,
+                       seihdr, marker_type);
         free(gops);
     }
-    fclose(fo);
+    pf_output_commit();
     if (!pre) scan_result_free(&local);
     return rc;
 }
@@ -755,18 +779,69 @@ int pf_write_stream_pre(const char *in_path, const char *out_path,
 }
 
 /* ── plane collection ──────────────────────────────────────────────── */
-static void buf_append(uint8_t **d, size_t *len, size_t *cap,
-                       const uint8_t *p, size_t n)
+void pf_planes_init(PlaneData *pd)
 {
-    if (*len + n > *cap) {
-        size_t nc = *cap ? *cap * 2 : (1u << 16);
-        while (nc < *len + n) nc *= 2;
-        *d = (uint8_t *)realloc(*d, nc);
-        if (!*d) pf_fatal("out of memory");
-        *cap = nc;
+    memset(pd, 0, sizeof(*pd));
+    pd->frame_rate = -1;
+}
+
+static void planes_reserve(PlaneData *pd, int p, size_t need)
+{
+    if (need <= pd->caps[p])
+        return;
+    size_t cap = pd->caps[p] ? pd->caps[p] : (1u << 16);
+    while (cap < need)
+        cap *= 2;
+    pd->bufs[p] = (uint8_t *)realloc(pd->bufs[p], cap);
+    if (!pd->bufs[p]) pf_fatal("out of memory");
+    pd->caps[p] = cap;
+}
+
+int pf_planes_append(PlaneData *pd, const uint8_t *ofmd, size_t n)
+{
+    OfmdFields f;
+    if (ofmd_fields(ofmd, n, &f) != 0 || f.frame_rate < 1 ||
+        f.frame_rate > 7 || f.frames <= 0 || f.planes <= 0)
+        return 0;
+    size_t nfr = (size_t)f.frames;
+    if ((size_t)f.planes * nfr > n - OFMD_HDR)
+        return 0;
+
+    if (f.planes > pd->np) {
+        size_t np = (size_t)f.planes;
+        pd->bufs = (uint8_t **)realloc(pd->bufs, np * sizeof(*pd->bufs));
+        pd->caps = (size_t *)realloc(pd->caps, np * sizeof(*pd->caps));
+        if (!pd->bufs || !pd->caps) pf_fatal("out of memory");
+        for (int p = pd->np; p < f.planes; p++) {
+            pd->bufs[p] = NULL;
+            pd->caps[p] = 0;
+            planes_reserve(pd, p, pd->frames + nfr);
+            memset(pd->bufs[p], 0x80, pd->frames);
+        }
+        pd->np = f.planes;
     }
-    memcpy(*d + *len, p, n);
-    *len += n;
+    for (int p = 0; p < pd->np; p++) {
+        planes_reserve(pd, p, pd->frames + nfr);
+        if (p < f.planes)
+            memcpy(pd->bufs[p] + pd->frames,
+                   ofmd + OFMD_HDR + (size_t)p * nfr, nfr);
+        else
+            memset(pd->bufs[p] + pd->frames, 0x80, nfr);
+    }
+    pd->frames += nfr;
+    pd->msgs++;
+    if (pd->frame_rate < 0)
+        pd->frame_rate = f.frame_rate;
+    return 1;
+}
+
+void pf_planes_free(PlaneData *pd)
+{
+    for (int p = 0; p < pd->np; p++)
+        free(pd->bufs[p]);
+    free(pd->bufs);
+    free(pd->caps);
+    pf_planes_init(pd);
 }
 
 static int all_undefined(const uint8_t *d, size_t n)
@@ -788,10 +863,8 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
     PfReader r;
     pf_reader_init(&r, fp);
 
-    uint8_t **bufs = NULL;
-    size_t *lens = NULL, *caps = NULL;
-    int np = 0, frame_rate = -1;
-    long long msgs = 0;
+    PlaneData pd;
+    pf_planes_init(&pd);
 
     PfProgress pr;
     pf_progress_start(&pr, "Exporting", pf_file_size(in_path));
@@ -803,32 +876,8 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
         size_t rlen = 0;
         uint8_t *rbsp = ebsp_to_rbsp(r.nal + 1, r.nal_len - 1, &rlen);
         long idx = find_ofmd(rbsp, rlen);
-        if (idx < 0) { free(rbsp); continue; }
-        OfmdFields f;
-        if (ofmd_fields(rbsp + idx, rlen - (size_t)idx, &f) != 0 ||
-            !(f.frame_rate >= 1 && f.frame_rate <= 7) || f.frames <= 0) {
-            free(rbsp);
-            continue;
-        }
-        if (frame_rate < 0)
-            frame_rate = f.frame_rate;
-
-        if (np == 0) {
-            np = f.planes;
-            bufs = (uint8_t **)calloc(np ? np : 1, sizeof(uint8_t *));
-            lens = (size_t *)calloc(np ? np : 1, sizeof(size_t));
-            caps = (size_t *)calloc(np ? np : 1, sizeof(size_t));
-            if (!bufs || !lens || !caps) pf_fatal("out of memory");
-        }
-        msgs++;
-        size_t base = (size_t)idx + OFMD_HDR;
-        int nfr = f.frames;
-        for (int p = 0; p < np; p++) {
-            size_t start = base + (size_t)p * nfr;
-            if (start + (size_t)nfr > rlen)
-                break;
-            buf_append(&bufs[p], &lens[p], &caps[p], rbsp + start, (size_t)nfr);
-        }
+        if (idx >= 0)
+            pf_planes_append(&pd, rbsp + idx, rlen - (size_t)idx);
         free(rbsp);
         pf_progress_tick(&pr, r.bytes_read);
     }
@@ -836,27 +885,27 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
     pf_reader_free(&r);
     fclose(fp);
 
-    if (np == 0 || frame_rate < 0)
+    if (pd.np == 0)
         pf_fatal("no 3D planes found in '%s'", in_path);
 
-    if (have_plane && (only_plane < 0 || only_plane >= np))
-        pf_fatal("plane %d is not present (input has %d plane(s))", only_plane, np);
+    if (have_plane && (only_plane < 0 || only_plane >= pd.np))
+        pf_fatal("plane %d is not present (input has %d plane(s))", only_plane, pd.np);
 
-    int eff_fr = have_fps ? fps_override : frame_rate;
+    int eff_fr = have_fps ? fps_override : pd.frame_rate;
     if (drop_frame && eff_fr != 4)
         pf_fatal("drop_frame requires a frame rate of 4 (29.97)");
 
     memset(out, 0, sizeof(*out));
     out->frame_rate = eff_fr;
     out->drop_frame = drop_frame ? 1 : 0;
-    out->planes = (OfsPlane *)calloc(np ? np : 1, sizeof(OfsPlane));
+    out->planes = (OfsPlane *)calloc((size_t)pd.np, sizeof(OfsPlane));
     if (!out->planes) pf_fatal("out of memory");
 
     int n = 0;
-    for (int p = 0; p < np; p++) {
+    for (int p = 0; p < pd.np; p++) {
         if (have_plane && p != only_plane)
             continue;
-        if (lens[p] == 0 || all_undefined(bufs[p], lens[p]))
+        if (all_undefined(pd.bufs[p], pd.frames))
             continue;
         OfsPlane *o = &out->planes[n];
         memset(o, 0, sizeof(*o));
@@ -864,9 +913,9 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
         pf_make_guid(o->guid, p);
         o->frame_rate = eff_fr;
         o->drop_frame = drop_frame ? 1 : 0;
-        o->num_frames = (uint32_t)lens[p];
-        o->offsets = bufs[p];
-        bufs[p] = NULL;
+        o->num_frames = (uint32_t)pd.frames;
+        o->offsets = pd.bufs[p];
+        pd.bufs[p] = NULL;
         pf_depth_check(o->offsets, o->num_frames, p, force, "stream");
         if (out->num_frames == 0)
             out->num_frames = o->num_frames;
@@ -874,11 +923,8 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
     }
     out->n = n;
 
-    for (int p = 0; p < np; p++)
-        free(bufs[p]);
-    free(bufs); free(lens); free(caps);
-
-    *out_msgs = msgs;
+    *out_msgs = pd.msgs;
+    pf_planes_free(&pd);
 }
 
 /* ── export to OFS ──────────────────────────────────────────────────── */
@@ -938,6 +984,8 @@ int cmd_export_json(const char *in_path, const char *out_path, int fps_override,
     collect_stream_planes(in_path, &set, &msgs, fps_override, have_fps,
                           drop_frame, have_plane, only_plane, force);
 
+    if (set.n == 0)
+        pf_fatal("every plane in '%s' is empty; nothing to export", in_path);
     int combined = pf_path_has_ext(out_path, ".json");
     if (pjson_write(out_path, &set, combined) != 0) {
         planeset_free(&set);

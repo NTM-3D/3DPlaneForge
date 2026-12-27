@@ -24,6 +24,17 @@ static long long now_ms(void)
 
 int pf_quiet = 0;
 
+int pf_can_ask(void)
+{
+#ifdef _WIN32
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) &&
+           GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode);
+#else
+    return isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
+#endif
+}
+
 /* Small cache so repeated lookups of the same file avoid a reopen. */
 #define PFS_CACHE 4
 static struct { char path[1024]; long long sz; } pfs_cache[PFS_CACHE];

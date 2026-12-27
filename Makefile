@@ -20,7 +20,7 @@ all: $(BIN)
 $(BIN): $(OBJS) $(RCOBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(RCOBJ)
 
-src/%.o: src/%.c src/pf.h src/version.h
+src/%.o: src/%.c $(wildcard src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/version_rc.o: src/version.rc src/version.h

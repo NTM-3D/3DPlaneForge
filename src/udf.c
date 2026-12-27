@@ -1113,6 +1113,8 @@ static int extend_metadata(Udf *u, uint64_t add_blocks, char *err, size_t errcap
                          u->parts[m->part].length, (uint32_t)total,
                          err, errcap) != 0)
         goto done;
+    if (u->root)
+        udf_node_reload(u, u->root);
     rc = 0;
 
 done:
@@ -1406,8 +1408,8 @@ int udf_rewrite_file(Udf *u, UdfNode *n, const PfExtent *ext, size_t count,
         while (len) {
             UdfAllocExtent a;
             uint64_t blocks = len / UDF_BLOCK;
-            if (blocks > UDF_MAX_EXTENT / UDF_BLOCK)
-                blocks = UDF_MAX_EXTENT / UDF_BLOCK;
+            if (blocks > UDF_LONGEST_EXTENT / UDF_BLOCK)
+                blocks = UDF_LONGEST_EXTENT / UDF_BLOCK;
             int got = phys_to_alloc(u, off / UDF_BLOCK, blocks, &a);
             if (got < 0) {
                 set_err(err, errcap, "extent %zu is outside every partition", i);
@@ -1924,6 +1926,458 @@ static void detect_encryption(Udf *u)
             return;
         }
     }
+}
+
+/* ── making room ────────────────────────────────────────────────────── */
+
+/* Files up to this size are moved behind the other data when they are in the
+ * way; larger ones are shifted, so the image grows only by what is new. */
+#define UDF_SMALL_GROUP (UINT64_C(64) * 1024 * 1024)
+
+/* Files that share data, such as an SSIF and the two views it interleaves,
+ * must move together. */
+typedef struct {
+    uint64_t lo, hi;            /* physical span */
+    uint64_t bytes;
+    int      own;               /* the files room is made for */
+    int      placed;
+    uint64_t shift;             /* distance for a shifted group */
+    uint64_t to;                /* new place of a relocated group */
+} RoomGroup;
+
+typedef struct {
+    uint64_t lo, hi;
+    size_t   node;
+} RoomRange;
+
+typedef struct {
+    Udf      *u;
+    UdfNode **node;
+    size_t    n, cap;
+} NodeList;
+
+static int in_metadata(const Udf *u, uint64_t phys)
+{
+    for (size_t i = 0; i < u->nmaps; i++) {
+        const UdfMap *m = &u->maps[i];
+        if (m->kind != 1)
+            continue;
+        for (size_t k = 0; k < m->next; k++) {
+            uint64_t lo = ((uint64_t)u->parts[m->part].start +
+                           m->ext[k].lbn) * UDF_BLOCK;
+            if (phys >= lo && phys - lo < (uint64_t)m->ext[k].blocks *
+                                              UDF_BLOCK)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int collect_node(const UdfNode *n, void *opaque, char *err,
+                        size_t errcap)
+{
+    NodeList *l = (NodeList *)opaque;
+    if (n->ref >= l->u->nmaps || l->u->maps[n->ref].kind != 1) {
+        set_err(err, errcap, "'%s' has its file entry outside the metadata "
+                "partition", n->name);
+        return -1;
+    }
+    for (size_t i = 0; i < l->n; i++)
+        if (l->node[i]->ref == n->ref && l->node[i]->lbn == n->lbn)
+            return 0;
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 256;
+        l->node = (UdfNode **)xrealloc(l->node, l->cap * sizeof(*l->node));
+    }
+    l->node[l->n++] = load_node(l->u, n->ref, n->lbn, n->name);
+    return 0;
+}
+
+static int room_range_compare(const void *a, const void *b)
+{
+    const RoomRange *x = (const RoomRange *)a, *y = (const RoomRange *)b;
+    return (x->lo > y->lo) - (x->lo < y->lo);
+}
+
+static size_t room_root(size_t *up, size_t i)
+{
+    while (up[i] != i)
+        i = up[i] = up[up[i]];
+    return i;
+}
+
+/* The blocks of the metadata file entries, the metadata itself and the fixed
+ * volume structures.  what: 0 fixed, 1 metadata contents, 2 file entries. */
+static int system_overlap(const Udf *u, int what, uint64_t lo, uint64_t hi)
+{
+    PfExtent want = {0, lo, hi - lo};
+    if (what == 0) {
+        if (udf_ranges_overlap(&want, 1, (uint64_t)u->vds_loc * UDF_BLOCK,
+                               u->vds_len) ||
+            udf_ranges_overlap(&want, 1, (uint64_t)u->avdp_sec * UDF_BLOCK,
+                               UDF_BLOCK))
+            return 1;
+        for (size_t i = 0; i < u->nlvid; i++)
+            if (udf_ranges_overlap(&want, 1,
+                                   (uint64_t)u->lvid_loc[i] * UDF_BLOCK,
+                                   u->lvid_len[i]))
+                return 1;
+        return 0;
+    }
+    for (size_t i = 0; i < u->nmaps; i++) {
+        const UdfMap *m = &u->maps[i];
+        if (m->kind != 1)
+            continue;
+        uint64_t start = (uint64_t)u->parts[m->part].start * UDF_BLOCK;
+        if (what == 2) {
+            if ((m->meta_lbn != UINT32_MAX &&
+                 udf_ranges_overlap(&want, 1, start + (uint64_t)m->meta_lbn *
+                                    UDF_BLOCK, UDF_BLOCK)) ||
+                (m->mirror_lbn != UINT32_MAX &&
+                 udf_ranges_overlap(&want, 1, start + (uint64_t)m->mirror_lbn *
+                                    UDF_BLOCK, UDF_BLOCK)))
+                return 1;
+            continue;
+        }
+        for (size_t k = 0; k < m->next + m->nmirror; k++) {
+            const UdfMetaExtent *e = k < m->next ? &m->ext[k]
+                                                 : &m->mirror[k - m->next];
+            if (udf_ranges_overlap(&want, 1,
+                                   start + (uint64_t)e->lbn * UDF_BLOCK,
+                                   (uint64_t)e->blocks * UDF_BLOCK))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Put the file entries of the metadata file and its mirror into new blocks
+ * and enter those in every logical volume descriptor. */
+static int move_metadata_entries(Udf *u, char *err, size_t errcap)
+{
+    for (size_t i = 0; i < u->nmaps; i++) {
+        UdfMap *m = &u->maps[i];
+        uint64_t base = 0;
+        uint32_t was[2] = {m->meta_lbn, m->mirror_lbn}, now[2];
+        if (m->kind != 1)
+            continue;
+        if (grow_tail(u, 2, &base, err, errcap) != 0)
+            return -1;
+        uint32_t start = u->parts[m->part].start;
+        for (int k = 0; k < 2; k++) {
+            uint8_t fe[UDF_BLOCK];
+            now[k] = was[k];
+            if (was[k] == UINT32_MAX)
+                continue;
+            if (read_sector(u, (uint64_t)start + was[k], fe) != 0) {
+                set_err(err, errcap, "cannot read a metadata file entry");
+                return -1;
+            }
+            if (tag_id(fe) != UDF_TAG_FE && tag_id(fe) != UDF_TAG_EFE)
+                continue;       /* an unusable mirror stays unusable */
+            now[k] = (uint32_t)(base + (uint64_t)k - start);
+            put32(fe + 12, now[k]);
+            seal_desc(fe, le16(fe + 10));
+            if (write_sector(u, base + (uint64_t)k, fe, err, errcap) != 0)
+                return -1;
+        }
+
+        int changed = 0;
+        for (uint32_t s = 0; s < u->vds_len / UDF_BLOCK; s++) {
+            uint8_t lvd[UDF_BLOCK];
+            if (read_sector(u, (uint64_t)u->vds_loc + s, lvd) != 0 ||
+                tag_id(lvd) != UDF_TAG_LVD)
+                continue;
+            size_t off = 440;
+            uint32_t maps = le32(lvd + 268);
+            for (uint32_t k = 0; k < maps && off + 2 <= UDF_BLOCK; k++) {
+                size_t len = lvd[off + 1];
+                if (len < 2 || off + len > UDF_BLOCK)
+                    break;
+                if (k == i && lvd[off] == 2 && len >= 64) {
+                    put32(lvd + off + 40, now[0]);
+                    put32(lvd + off + 44, now[1]);
+                    changed = 1;
+                }
+                off += len;
+            }
+            seal_desc(lvd, le16(lvd + 10));
+            if (write_sector(u, (uint64_t)u->vds_loc + s, lvd, err,
+                             errcap) != 0)
+                return -1;
+        }
+        if (!changed) {
+            set_err(err, errcap, "logical volume descriptor not found");
+            return -1;
+        }
+        m->meta_lbn = now[0];
+        m->mirror_lbn = now[1];
+        if (write_reserve_vds(u, u->img_size / UDF_BLOCK - UDF_ANCHOR_BLOCKS,
+                              err, errcap) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int udf_make_room(Udf *u, UdfNode *const *own, size_t nown, uint64_t start,
+                  uint64_t size, uint64_t extra, UdfRoom *out, char *err,
+                  size_t errcap)
+{
+    NodeList list = {u, NULL, 0, 0};
+    RoomRange *range = NULL;
+    size_t nrange = 0, *up = NULL, moves_cap = 0;
+    RoomGroup *group = NULL;
+    size_t *of = NULL, ngroup = 0;
+    UdfNodeId parents[128];
+    int rc = -1;
+
+    memset(out, 0, sizeof(*out));
+    if (!nown || !size || start % UDF_BLOCK || size % UDF_BLOCK ||
+        extra % UDF_BLOCK) {
+        set_err(err, errcap, "invalid space request");
+        return -1;
+    }
+    if (udf_walk_tree(u, u->root, parents, 0, collect_node, &list, err,
+                      errcap) != 0)
+        goto done;
+
+    /* Physical ranges of all file data, then groups of files sharing some. */
+    for (size_t i = 0; i < list.n; i++)
+        nrange += list.node[i]->next;
+    range = (RoomRange *)xmalloc((nrange + 1) * sizeof(*range));
+    nrange = 0;
+    for (size_t i = 0; i < list.n; i++)
+        for (size_t k = 0; k < list.node[i]->next; k++) {
+            const PfExtent *e = &list.node[i]->ext[k];
+            if (e->phys == UINT64_MAX || !e->len || in_metadata(u, e->phys))
+                continue;
+            range[nrange].lo = e->phys;
+            range[nrange].hi = e->phys + (e->len + UDF_BLOCK - 1) /
+                                             UDF_BLOCK * UDF_BLOCK;
+            range[nrange++].node = i;
+        }
+    qsort(range, nrange, sizeof(*range), room_range_compare);
+    up = (size_t *)xmalloc((list.n + 1) * sizeof(*up));
+    for (size_t i = 0; i < list.n; i++)
+        up[i] = i;
+    for (size_t i = 0, far = 0; i < nrange; i++) {
+        if (i && range[i].lo < range[far].hi)
+            up[room_root(up, range[i].node)] = room_root(up, range[far].node);
+        if (!i || range[i].hi > range[far].hi)
+            far = i;
+    }
+
+    group = (RoomGroup *)xmalloc((list.n + 1) * sizeof(*group));
+    memset(group, 0, (list.n + 1) * sizeof(*group));
+    of = (size_t *)xmalloc((list.n + 1) * sizeof(*of));
+    for (size_t i = 0; i < list.n; i++)
+        if (room_root(up, i) == i)
+            of[i] = ngroup++;
+    for (size_t i = 0; i < list.n; i++)
+        of[i] = of[room_root(up, i)];
+    for (size_t i = 0; i < ngroup; i++)
+        group[i].lo = UINT64_MAX;
+    for (size_t i = 0; i < list.n; i++)
+        for (size_t k = 0; k < nown; k++)
+            if (list.node[i]->ref == own[k]->ref &&
+                list.node[i]->lbn == own[k]->lbn)
+                group[of[i]].own = 1;
+    for (size_t i = 0; i < nrange; i++) {
+        RoomGroup *g = &group[of[range[i].node]];
+        uint64_t from = range[i].lo < g->hi ? g->hi : range[i].lo;
+        if (range[i].hi > from)
+            g->bytes += range[i].hi - from;
+        if (range[i].lo < g->lo)
+            g->lo = range[i].lo;
+        if (range[i].hi > g->hi)
+            g->hi = range[i].hi;
+    }
+    for (size_t i = 0; i < list.n; i++) {
+        if (!group[of[i]].own)
+            continue;
+        size_t k = 0;
+        while (k < nown && (list.node[i]->ref != own[k]->ref ||
+                            list.node[i]->lbn != own[k]->lbn))
+            k++;
+        if (k == nown) {
+            set_err(err, errcap, "file '%s' shares data with the 3D video",
+                    list.node[i]->name);
+            goto done;
+        }
+    }
+
+    /* Shift large groups in rising order, each just past what precedes it.
+     * claimed ends where the last shifted one does. */
+    uint64_t part_end = 0, claimed = start + size;
+    for (size_t i = 0; i < u->nmaps; i++)
+        if (u->maps[i].kind == 0)
+            part_end = ((uint64_t)u->parts[u->maps[i].part].start +
+                        u->parts[u->maps[i].part].length) * UDF_BLOCK;
+    for (;;) {
+        size_t best = ngroup;
+        for (size_t i = 0; i < nrange && range[i].lo < claimed; i++) {
+            size_t at = of[range[i].node];
+            const RoomGroup *g = &group[at];
+            if (range[i].hi > start && !g->own && !g->shift &&
+                g->bytes > UDF_SMALL_GROUP &&
+                (best == ngroup || g->lo < group[best].lo))
+                best = at;
+        }
+        if (best == ngroup)
+            break;
+        group[best].shift = (claimed - group[best].lo + 65535) / 65536 * 65536;
+        claimed = group[best].hi + group[best].shift;
+        out->shifted += group[best].bytes;
+    }
+
+    /* Everything small inside the used span goes behind it. */
+    uint64_t small = 0;
+    for (size_t i = 0; i < nrange && range[i].lo < claimed; i++) {
+        RoomGroup *g = &group[of[range[i].node]];
+        if (range[i].hi <= start || g->own || g->shift || g->placed)
+            continue;
+        g->placed = 1;
+        g->to = small;          /* one run per group, in its old order */
+        small += g->bytes;
+    }
+    if (system_overlap(u, 0, start, claimed)) {
+        set_err(err, errcap, "volume structures are in the way");
+        goto done;
+    }
+
+    uint64_t image = u->img_size, tail = claimed > image ? claimed : image;
+    if (small || extra || claimed > part_end ||
+        ((uint64_t)u->res_loc * UDF_BLOCK < claimed &&
+         (uint64_t)u->res_loc * UDF_BLOCK + u->res_len > start)) {
+        uint64_t off = 0, want = tail - image + small + extra;
+        if (udf_append_data(u, (want ? want : UDF_BLOCK) / UDF_BLOCK, &off,
+                            err, errcap) != 0)
+            goto done;
+    }
+    out->extra = tail + small;
+
+    /* Metadata last: it is appended behind the space just reserved. */
+    if (system_overlap(u, 1, start, claimed)) {
+        if (extend_metadata(u, 1, err, errcap) != 0)
+            goto done;
+    }
+    if (system_overlap(u, 2, start, claimed) &&
+        move_metadata_entries(u, err, errcap) != 0)
+        goto done;
+
+    uint64_t covered = 0;
+    for (size_t i = 0; i < nrange; i++) {
+        /* A range already covered by its predecessors is moved with them. */
+        uint64_t before = covered;
+        if (range[i].hi > covered)
+            covered = range[i].hi;
+        RoomGroup *g = &group[of[range[i].node]];
+        if (!g->shift && !g->placed)
+            continue;
+        uint64_t lo = range[i].lo, hi = range[i].hi;
+        if (lo < before)
+            lo = before;
+        if (lo >= hi)
+            continue;
+        if (out->nmoves == moves_cap) {
+            moves_cap = moves_cap ? moves_cap * 2 : 64;
+            out->moves = (PfMove *)xrealloc(out->moves,
+                                            moves_cap * sizeof(*out->moves));
+        }
+        PfMove *m = &out->moves[out->nmoves++];
+        memset(m, 0, sizeof(*m));
+        m->src = lo;
+        m->len = hi - lo;
+        if (g->shift) {
+            m->dst = lo + g->shift;
+        } else {
+            m->dst = tail + g->to;
+            g->to += m->len;
+            out->relocated++;
+        }
+    }
+
+    for (size_t i = 0; i < list.n; i++) {
+        const RoomGroup *g = &group[of[i]];
+        UdfNode *n = list.node[i];
+        PfExtent *next = NULL;
+        size_t count = 0, cap = 0;
+        if ((!g->shift && !g->placed) || !n->next)
+            continue;
+        for (size_t k = 0; k < n->next; k++) {
+            uint64_t off = 0, len = n->ext[k].len;
+            if (n->ext[k].phys == UINT64_MAX) {
+                free(next);
+                set_err(err, errcap, "'%s' has holes and cannot be moved",
+                        n->name);
+                goto done;
+            }
+            while (off < len) {
+                uint64_t at = n->ext[k].phys + off;
+                size_t j = 0, end = out->nmoves;
+                while (j < end) {       /* moves are sorted by source */
+                    size_t mid = j + (end - j) / 2;
+                    if (out->moves[mid].src + out->moves[mid].len <= at)
+                        j = mid + 1;
+                    else
+                        end = mid;
+                }
+                if (j == out->nmoves || at < out->moves[j].src) {
+                    free(next);
+                    set_err(err, errcap, "cannot map the data of '%s'",
+                            n->name);
+                    goto done;
+                }
+                uint64_t skip = at - out->moves[j].src;
+                uint64_t take = out->moves[j].len - skip;
+                if (take > len - off)
+                    take = len - off;
+                PfExtent *last = count ? &next[count - 1] : NULL;
+                uint64_t phys = out->moves[j].dst + skip;
+                /* The file keeps its own cuts: they fit its chunks. */
+                if (last && off && last->phys + last->len == phys) {
+                    last->len += take;
+                } else {
+                    if (count == cap) {
+                        cap = cap ? cap * 2 : 16;
+                        next = (PfExtent *)xrealloc(next,
+                                                    cap * sizeof(*next));
+                    }
+                    next[count++] = (PfExtent){n->ext[k].logical + off, phys,
+                                               take};
+                }
+                off += take;
+            }
+        }
+        int bad = udf_rewrite_file(u, n, next, count, n->size, err, errcap);
+        free(next);
+        if (bad)
+            goto done;
+    }
+    rc = 0;
+
+done:
+    for (size_t i = 0; i < list.n; i++)
+        udf_node_free(list.node[i]);
+    free(list.node);
+    free(range);
+    free(up);
+    free(group);
+    free(of);
+    if (rc) {
+        free(out->moves);
+        memset(out, 0, sizeof(*out));
+    }
+    return rc;
+}
+
+void udf_node_reload(Udf *u, UdfNode *n)
+{
+    UdfNode *fresh = load_node(u, n->ref, n->lbn, n->name);
+    UdfNode old = *n;
+    *n = *fresh;
+    *fresh = old;
+    udf_node_free(fresh);
 }
 
 Udf *udf_open(PfImage *img)

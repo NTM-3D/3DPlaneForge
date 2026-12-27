@@ -50,6 +50,8 @@ typedef struct {
     int nsub_plane;
     const char *set_default_sub; /* NULL, or TRACK[=all|=forced] */
     int analyze;
+    int verify;
+    int no_undo;            /* write without an undo file */
     int json_output;
     int dump_sei;
     int list_subs;
@@ -57,10 +59,17 @@ typedef struct {
     int debug;
     int show_empty;
     int io_stats;
+    int full_scan;
     int dry_run;
     int have_fps;
     int fps;
     int drop_frame;
+    int have_adjust;
+    int adjust;             /* added to every depth of the target planes */
+    int clear_plane;
+    int have_copy;
+    int copy_from;
+    const char *range;      /* START-END in frames or times, or NULL */
     int have_plane;
     int plane;
     int have_depth;

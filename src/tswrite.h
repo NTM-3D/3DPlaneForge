@@ -21,6 +21,14 @@
 #define PF_TS_SRC_PACKET 192
 #define PF_TS_PACKET     188
 
+/* Part of a PES payload that is sent in transport packets of its own, with
+ * the transport_priority bit set.  Players find the 3D plane messages that
+ * way.  len is 0 when there is none. */
+typedef struct {
+    size_t start;
+    size_t len;
+} PfTsRange;
+
 /* One PES unit of the selected PID.  elementary starts after the PES header
  * and contains Annex-B bytes. */
 typedef struct {
@@ -32,6 +40,9 @@ typedef struct {
     int            has_dts;
     uint64_t       pts;            /* 90 kHz */
     uint64_t       dts;            /* 90 kHz */
+    PfTsRange     *priority;       /* a transform may store here the part of
+                                      its new payload that needs priority
+                                      packets.  May be NULL. */
 } PfTsPes;
 
 /* Replace one PES payload.  Return 0 to keep the original packets, 1 after
@@ -125,12 +136,25 @@ int pf_ts_compare_pes_payload(PfImage *left, const PfExtent *left_ext,
                               size_t nright, uint64_t right_size, uint16_t pid,
                               char *err, size_t errcap);
 
+/* Interleaving chunks of the clip being rebuilt, in source packets.  Every
+ * input packet stays in its own chunk: a chunk that grew is filled up to a
+ * multiple of 32 packets with null packets, as a disc muxer does, so no later
+ * chunk moves against its base video.  new_len receives the new lengths; the
+ * last one is left without filling. */
+typedef struct {
+    const uint32_t *old_len;
+    uint32_t       *new_len;
+    size_t          n;
+} PfTsChunks;
+
 /* Repacketize a clip described by an extent list.  pid selects the elementary
- * stream to rebuild; every other packet is copied.  err may be NULL. */
+ * stream to rebuild; every other packet is copied.  chunks and err may be
+ * NULL. */
 int pf_ts_repacketize(PfImage *img, const PfExtent *extents, size_t count,
                       uint64_t size, uint16_t pid, FILE *out,
                       PfTsTransform transform, void *ctx,
                       PfTsPositionMap position_map, void *position_ctx,
+                      const PfTsChunks *chunks,
                       PfTsStats *stats, char *err, size_t errcap);
 
 #endif /* PF_TSWRITE_H */

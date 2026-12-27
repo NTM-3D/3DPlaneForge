@@ -21,6 +21,7 @@ typedef struct {
     size_t   len;
     uint64_t logical;   /* logical stream offset */
     uint64_t phys;      /* physical image offset */
+    int      priority;
 } BufSpan;
 
 typedef struct {
@@ -46,6 +47,8 @@ struct M2ts {
     size_t    chunk_pos;
     uint64_t  read_off;
     int       eof;
+    int       priority;     /* transport_priority of the current packet */
+    size_t    window;       /* read size for header-only access, or 0 */
 
     uint8_t  *buf;
     size_t    len;
@@ -139,6 +142,7 @@ static void span_push(M2ts *m, size_t boff, uint64_t logical, uint64_t phys,
         BufSpan *last = &m->spans[m->nspans - 1];
         if (last->boff + last->len == boff &&
             last->logical + last->len == logical &&
+            last->priority == m->priority &&
             ((last->phys == UINT64_MAX && phys == UINT64_MAX) ||
              (last->phys != UINT64_MAX && phys != UINT64_MAX &&
               last->phys + last->len == phys))) {
@@ -156,6 +160,7 @@ static void span_push(M2ts *m, size_t boff, uint64_t logical, uint64_t phys,
     s->len = len;
     s->logical = logical;
     s->phys = phys;
+    s->priority = m->priority;
 }
 
 static void map_append(M2ts *m, size_t boff, uint64_t logical, size_t len)
@@ -317,7 +322,8 @@ static int fill_chunk(M2ts *m)
         return 0;
 
     uint64_t left = m->size - m->read_off;
-    size_t n = left < M2TS_CHUNK ? (size_t)left : M2TS_CHUNK;
+    size_t want = m->window ? m->window : M2TS_CHUNK;
+    size_t n = left < want ? (size_t)left : want;
     n -= n % M2TS_PACKET_SIZE;
     if (n == 0) {
         m->read_off = m->size;
@@ -383,6 +389,7 @@ static void process_packet(M2ts *m, const uint8_t *pkt, uint64_t logical)
     m->cc_last = (uint8_t)cc;
     m->cc_valid = 1;
 
+    m->priority = (ts[1] & 0x20) != 0;
     const uint8_t *data = ts + payload;
     uint64_t data_logical = logical + 4 + payload;
     size_t skip = 0;
@@ -473,6 +480,7 @@ static void build_nal(M2ts *m, M2tsNal *out, size_t hdr, size_t end)
     out->pts = 0;
     out->dts = 0;
     out->nspans = 0;
+    out->priority = 1;
 
     size_t si = m->span_scan;
     while (si < m->nspans) {
@@ -502,6 +510,8 @@ static void build_nal(M2ts *m, M2tsNal *out, size_t hdr, size_t end)
         dst->phys = s->phys == UINT64_MAX ? UINT64_MAX
                                           : s->phys + (a - s->boff);
         dst->len = b - a;
+        if (!s->priority)
+            out->priority = 0;
 
         /* A span that crosses end also covers the start of the next NAL, so
          * the cursor must stay on it instead of moving past it. */
@@ -597,6 +607,12 @@ int m2ts_seek(M2ts *m, uint64_t offset)
     return 0;
 }
 
+void m2ts_set_window(M2ts *m, size_t bytes)
+{
+    bytes -= bytes % M2TS_PACKET_SIZE;
+    m->window = bytes < M2TS_CHUNK ? bytes : M2TS_CHUNK;
+}
+
 int m2ts_next_nal(M2ts *m, M2tsNal *out)
 {
     if (!m || !out)
@@ -641,6 +657,13 @@ int m2ts_next_nal(M2ts *m, M2tsNal *out)
 
         int nsclen = 0;
         size_t nxt = find_sc(m->buf, hdr, m->len, &nsclen);
+        if (nxt == SIZE_MAX && !m->eof && m->window && m->len - hdr >= 8 &&
+            pf_is_video_slice(m->buf[hdr] & 0x1f)) {
+            /* Keep the last bytes: they may begin the next start code. */
+            build_nal(m, out, hdr, m->len - 3);
+            m->pos = m->len - 3;
+            return 1;
+        }
         if (nxt == SIZE_MAX && !m->eof) {
             int r = pump_chunk(m);
             if (r < 0)

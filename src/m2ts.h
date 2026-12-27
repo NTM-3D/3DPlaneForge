@@ -34,6 +34,8 @@ typedef struct {
     uint64_t       pts;        /* 90 kHz */
     uint64_t       dts;        /* 90 kHz */
     uint64_t       stream_offset;  /* logical offset of the first NAL byte */
+    int            priority;       /* every packet of it has the
+                                      transport_priority bit */
     M2tsSpan      *spans;
     size_t         nspans;
 } M2tsNal;
@@ -52,6 +54,11 @@ int m2ts_set_pid(M2ts *m, uint16_t pid);
 /* Seek to a logical stream offset.  The offset is rounded down to a 192-byte
  * source-packet boundary and PES/NAL assembly restarts. */
 int m2ts_seek(M2ts *m, uint64_t offset);
+
+/* Limit each read to about 'bytes' and return a video slice as soon as its
+ * header is buffered, without the rest of its data.  Meant for looking at the
+ * start of an access unit after a seek; 0 restores whole NALs. */
+void m2ts_set_window(M2ts *m, size_t bytes);
 
 /* Fetch the next NAL of the selected PID.
  *   1  a NAL was returned

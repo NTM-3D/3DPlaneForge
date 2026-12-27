@@ -22,8 +22,8 @@
 #define READ_CHUNK (1024u * 1024u)
 #define ATC_MASK   UINT32_C(0x3fffffff)
 #define ATC_HALF   UINT32_C(0x20000000)
-#define ATC_MAX_STEP UINT32_C(0x01000000)
-#define ATC_DEFAULT_STEP UINT32_C(0x1e0f)
+/* Arrival distance of packets at 48 Mbit/s, the fastest a clip may run. */
+#define ATC_MIN_STEP UINT32_C(846)
 
 typedef struct {
     PfFile   f;
@@ -42,9 +42,12 @@ typedef struct {
 
 typedef struct {
     uint32_t last;
-    uint32_t offset;
-    uint32_t step;
+    uint32_t flags;             /* copy-permission bits of the last packet */
     int      have_last;
+    const PfTsChunks *chunks;
+    size_t   chunk;             /* chunk being written */
+    uint64_t chunk_end;         /* its end in input packets */
+    uint64_t chunk_start;       /* its start in output packets */
 } AtcState;
 
 static void set_err(char *err, size_t cap, const char *fmt, ...)
@@ -562,30 +565,34 @@ static void atc_adjust(AtcState *state, uint8_t *pkt)
     uint8_t *ts = pkt + TS_EXTRA;
     unsigned afc = (ts[3] >> 4) & 3;
 
-    if ((afc & 2) && ts[4] >= 1 && (ts[5] & 0x80)) {
+    if ((afc & 2) && ts[4] >= 1 && (ts[5] & 0x80))
         state->have_last = 0;
-        state->offset = 0;
-        state->step = ATC_DEFAULT_STEP;
-    }
 
-    if (!state->have_last) {
-        state->last = raw;
-        state->have_last = 1;
-        return;
+    /* A packet keeps its arrival time.  Only when added packets still occupy
+     * that time does it follow them at the highest rate, until the stream has
+     * caught up; the delay never carries on through the clip. */
+    uint32_t atc = raw;
+    if (state->have_last) {
+        uint32_t delta = (raw - state->last) & ATC_MASK;
+        if (delta < ATC_MIN_STEP || delta >= ATC_HALF)
+            atc = (state->last + ATC_MIN_STEP) & ATC_MASK;
     }
-
-    uint32_t adjusted = (raw + state->offset) & ATC_MASK;
-    uint32_t delta = (adjusted - state->last) & ATC_MASK;
-    if (delta == 0 || delta >= ATC_HALF) {
-        uint32_t step = state->step ? state->step : ATC_DEFAULT_STEP;
-        adjusted = (state->last + step) & ATC_MASK;
-        state->offset = (adjusted - raw) & ATC_MASK;
-        delta = step;
+    /* A clock reference states its own arrival time, so it moves along. */
+    if (atc != raw && (afc & 2) && ts[4] >= 7 && (ts[5] & 0x10)) {
+        const uint64_t wrap = (UINT64_C(1) << 33) * 300;
+        uint64_t base = ((uint64_t)read_u32(ts + 6) << 1) | (ts[10] >> 7);
+        uint64_t pcr = base * 300 + (((ts[10] & 1u) << 8) | ts[11]);
+        pcr = (pcr + ((atc - raw) & ATC_MASK)) % wrap;
+        base = pcr / 300;
+        unsigned extension = (unsigned)(pcr % 300);
+        write_u32(ts + 6, (uint32_t)(base >> 1));
+        ts[10] = (uint8_t)(((base & 1) << 7) | 0x7e | (extension >> 8));
+        ts[11] = (uint8_t)extension;
     }
-    if (delta < ATC_MAX_STEP)
-        state->step = delta;
-    state->last = adjusted;
-    write_u32(pkt, (header & ~ATC_MASK) | adjusted);
+    state->last = atc;
+    state->flags = header & ~ATC_MASK;
+    state->have_last = 1;
+    write_u32(pkt, state->flags | atc);
 }
 
 static int writer_put(FILE *out, const uint8_t *pkt, AtcState *atc,
@@ -731,14 +738,20 @@ static void out_push(OutVec *v, const uint8_t *pkt)
     v->n++;
 }
 
+/* True when a packet's adaptation field holds more than padding. */
+static int has_adaptation_data(const uint8_t *pkt)
+{
+    const uint8_t *ts = pkt + TS_EXTRA;
+    return (ts[3] & 0x20) && ts[4] > 0 && ts[5] != 0;
+}
+
 static void adaptation_payload(uint8_t *pkt, const uint8_t *orig,
                                size_t take, uint8_t *afc_out)
 {
     const uint8_t *ts = orig ? orig + TS_EXTRA : NULL;
-    unsigned orig_afc = ts ? (ts[3] >> 4) & 3 : 0;
     const uint8_t *orig_data = NULL;
 
-    if (ts && (orig_afc & 2)) {
+    if (ts && has_adaptation_data(orig)) {
         orig_data = ts + 5;
     }
 
@@ -771,22 +784,16 @@ static void adaptation_payload(uint8_t *pkt, const uint8_t *orig,
     *afc_out = afc;
 }
 
-/* Rebuild the target packets for one PES. */
+/* Rebuild the target packets for one PES.  Stream bytes first..end get packets
+ * of their own with transport_priority set; the packet before each limit is
+ * padded.  Without such a range (end is 0) the original bits are kept. */
 static void build_pes(ParsedPes *p, uint16_t pid, const uint8_t *stream,
-                      size_t stream_len, uint8_t *cc_next, OutVec *out)
+                      size_t stream_len, size_t first, size_t end,
+                      uint8_t *cc_next, OutVec *out)
 {
     size_t pos = 0, oi = 0;
-    uint32_t delta = ATC_DEFAULT_STEP;
     int have_atc = 0;
     uint32_t last_atc = 0, last_flags = 0;
-
-    if (p->ntargets >= 2) {
-        uint32_t a = read_u32(p->targets[0]) & ATC_MASK;
-        uint32_t b = read_u32(p->targets[1]) & ATC_MASK;
-        uint32_t d = (b - a) & ATC_MASK;
-        if (d != 0 && d < UINT32_C(0x1000000))
-            delta = d;
-    }
 
     do {
         uint8_t pkt[PF_TS_SRC_PACKET];
@@ -799,25 +806,27 @@ static void build_pes(ParsedPes *p, uint16_t pid, const uint8_t *stream,
             last_flags = read_u32(orig) & ~ATC_MASK;
             have_atc = 1;
         } else if (have_atc) {
-            last_atc = (last_atc + delta) & ATC_MASK;
+            last_atc = (last_atc + ATC_MIN_STEP) & ATC_MASK;
             write_u32(pkt, last_flags | last_atc);
         }
 
         size_t remain = stream_len - pos;
         size_t cap = 184;
-        if (orig) {
-            const uint8_t *ts = orig + TS_EXTRA;
-            unsigned afc = (ts[3] >> 4) & 3;
-            if (afc & 2)
-                cap = 184u - (1u + ts[4]);
-        }
+        if (orig && has_adaptation_data(orig))
+            cap = 184u - (1u + orig[TS_EXTRA + 4]);
         size_t take = remain < cap ? remain : cap;
+        int priority = pos >= first && pos < end;
+        size_t limit = pos < first ? first : end;
+        if (pos < limit && take > limit - pos)
+            take = limit - pos;
         uint8_t afc = 0;
         adaptation_payload(pkt, orig, take, &afc);
 
         uint8_t *ts = pkt + TS_EXTRA;
         ts[0] = 0x47;
         uint8_t b1 = orig ? (orig[TS_EXTRA + 1] & 0xa0) : 0;
+        if (end)
+            b1 = (uint8_t)((b1 & 0x80) | (priority ? 0x20 : 0));
         ts[1] = (uint8_t)(b1 | ((pid >> 8) & 0x1f) |
                           (pos == 0 ? 0x40 : 0));
         ts[2] = (uint8_t)(pid & 0xff);
@@ -837,12 +846,48 @@ static void build_pes(ParsedPes *p, uint16_t pid, const uint8_t *stream,
 
 /* ── group output ──────────────────────────────────────────────────── */
 
+/* True when the input packet starts the next chunk. */
+static int at_chunk_end(const AtcState *atc, uint64_t input_packet)
+{
+    return atc->chunks && atc->chunk + 1 < atc->chunks->n &&
+           input_packet == atc->chunk_end;
+}
+
+/* Fill and close the current chunk when input_packet starts the next one. */
+static int chunk_step(FILE *out, AtcState *atc, uint64_t input_packet,
+                      PfTsStats *stats, char *err, size_t errcap)
+{
+    if (!at_chunk_end(atc, input_packet))
+        return 0;
+    while (stats->packets_out % 32) {
+        uint8_t null[PF_TS_SRC_PACKET];
+        memset(null, 0xff, sizeof(null));
+        write_u32(null, atc->flags | atc->last);
+        null[4] = 0x47;
+        null[5] = 0x1f;
+        null[7] = 0x10;
+        if (writer_put(out, null, atc, stats, err, errcap) != 0)
+            return -1;
+    }
+    uint64_t len = stats->packets_out - atc->chunk_start;
+    if (len > UINT32_MAX) {
+        set_err(err, errcap, "a rebuilt chunk is too large");
+        return -1;
+    }
+    atc->chunks->new_len[atc->chunk++] = (uint32_t)len;
+    atc->chunk_start = stats->packets_out;
+    atc->chunk_end += atc->chunks->old_len[atc->chunk];
+    return 0;
+}
+
 static int write_group_unchanged(FILE *out, const PktVec *group, uint16_t pid,
                                  uint8_t *cc_next, int *cc_known,
                                  AtcState *atc, PfTsStats *stats, char *err,
-                                 size_t errcap)
+                                 size_t errcap, uint64_t packet_index)
 {
     for (size_t i = 0; i < group->n; i++) {
+        if (chunk_step(out, atc, packet_index + i, stats, err, errcap) != 0)
+            return -1;
         const uint8_t *pkt = group->data + i * PF_TS_SRC_PACKET;
         if (packet_pid(pkt) == pid) {
             uint8_t copy[PF_TS_SRC_PACKET];
@@ -874,9 +919,10 @@ static int write_group_unchanged(FILE *out, const PktVec *group, uint16_t pid,
 
 static int write_group_changed(FILE *out, const PktVec *group, uint16_t pid,
                                ParsedPes *p, const uint8_t *elem, size_t elen,
+                               PfTsRange range,
                                uint8_t *cc_next, int *cc_known,
                                AtcState *atc, PfTsStats *stats, char *err,
-                               size_t errcap)
+                               size_t errcap, uint64_t packet_index)
 {
     if (!*cc_known) {
         const uint8_t *ts = p->targets[0] + TS_EXTRA;
@@ -907,22 +953,40 @@ static int write_group_changed(FILE *out, const PktVec *group, uint16_t pid,
 
     OutVec built;
     memset(&built, 0, sizeof(built));
-    build_pes(p, pid, stream, stream_len, cc_next, &built);
+    size_t first = range.start ? p->header_len + range.start : 0;
+    size_t end = range.len ? p->header_len + range.start + range.len : 0;
+    build_pes(p, pid, stream, stream_len, end ? first : 0, end, cc_next,
+              &built);
     free(stream);
 
-    size_t last_target = 0;
+    size_t last_target = 0, ntargets = 0;
     int have_target = 0;
     for (size_t i = 0; i < group->n; i++) {
         const uint8_t *pkt = group->data + i * PF_TS_SRC_PACKET;
         if (packet_pid(pkt) == pid && packet_has_payload(pkt)) {
             last_target = i;
+            ntargets++;
             have_target = 1;
         }
     }
 
     size_t next = 0;
+    size_t extra = built.n > ntargets ? built.n - ntargets : 0;
     int emitted = 0;
     for (size_t i = 0; i < group->n; i++) {
+        /* A PES that runs across a chunk end grows before that end, so its
+         * remaining bytes stay in the next chunk. */
+        if (at_chunk_end(atc, packet_index + i) && next && i <= last_target)
+            for (; extra; extra--, next++)
+                if (writer_put(out, built.data + next * PF_TS_SRC_PACKET,
+                               atc, stats, err, errcap) != 0) {
+                    free(built.data);
+                    return -1;
+                }
+        if (chunk_step(out, atc, packet_index + i, stats, err, errcap) != 0) {
+            free(built.data);
+            return -1;
+        }
         const uint8_t *pkt = group->data + i * PF_TS_SRC_PACKET;
         if (packet_pid(pkt) == pid && packet_has_payload(pkt)) {
             if (next < built.n) {
@@ -980,11 +1044,12 @@ static int finish_group(FILE *out, const PktVec *group, uint16_t pid,
         return -1;
     if (parsed == 0)
         return write_group_unchanged(out, group, pid, cc_next, cc_known,
-                                     atc, stats, err, errcap);
+                                     atc, stats, err, errcap, packet_index);
 
     stats->pes_seen++;
     uint8_t *new_elem = NULL;
     size_t new_len = 0;
+    PfTsRange range = {0, 0};
     int changed = transform ? transform(&(PfTsPes){
         .pid = pid,
         .elementary = pes.elementary,
@@ -994,6 +1059,7 @@ static int finish_group(FILE *out, const PktVec *group, uint16_t pid,
         .has_dts = pes.has_dts,
         .pts = pes.pts,
         .dts = pes.dts,
+        .priority = &range,
     }, &new_elem, &new_len, ctx) : 0;
 
     int rc;
@@ -1003,11 +1069,12 @@ static int finish_group(FILE *out, const PktVec *group, uint16_t pid,
     } else if (changed == 0) {
         free(new_elem);
         rc = write_group_unchanged(out, group, pid, cc_next, cc_known,
-                                   atc, stats, err, errcap);
+                                   atc, stats, err, errcap, packet_index);
     } else {
         stats->pes_changed++;
         rc = write_group_changed(out, group, pid, &pes, new_elem, new_len,
-                                 cc_next, cc_known, atc, stats, err, errcap);
+                                 range, cc_next, cc_known, atc, stats, err, errcap,
+                                 packet_index);
         free(new_elem);
     }
     parsed_free(&pes);
@@ -1020,6 +1087,7 @@ int pf_ts_repacketize(PfImage *img, const PfExtent *extents, size_t count,
                       uint64_t size, uint16_t pid, FILE *out,
                       PfTsTransform transform, void *ctx,
                       PfTsPositionMap position_map, void *position_ctx,
+                      const PfTsChunks *chunks,
                       PfTsStats *stats, char *err, size_t errcap)
 {
     if (!img || !out || pid > 0x1fff) {
@@ -1046,7 +1114,12 @@ int pf_ts_repacketize(PfImage *img, const PfExtent *extents, size_t count,
     int rc = 0;
     uint64_t index = 0;
     uint64_t group_start = 0;
-    AtcState atc = { .step = ATC_DEFAULT_STEP };
+    AtcState atc;
+    memset(&atc, 0, sizeof(atc));
+    if (chunks && chunks->n) {
+        atc.chunks = chunks;
+        atc.chunk_end = chunks->old_len[0];
+    }
 
     for (;;) {
         uint8_t pkt[PF_TS_SRC_PACKET];
@@ -1064,7 +1137,9 @@ int pf_ts_repacketize(PfImage *img, const PfExtent *extents, size_t count,
                 started = 1;
                 group_start = index;
                 vec_push(&group, pkt);
-            } else if (writer_put(out, pkt, &atc, stats, err, errcap) != 0) {
+            } else if (chunk_step(out, &atc, index, stats, err,
+                                  errcap) != 0 ||
+                       writer_put(out, pkt, &atc, stats, err, errcap) != 0) {
                 rc = -1;
                 break;
             }
@@ -1092,6 +1167,10 @@ int pf_ts_repacketize(PfImage *img, const PfExtent *extents, size_t count,
 
     vec_free(&group);
     reader_close(&reader);
+    if (rc == 0 && atc.chunks && atc.chunk + 1 != chunks->n) {
+        set_err(err, errcap, "the chunk table does not match the clip");
+        rc = -1;
+    }
     if (rc == 0 && fflush(out) != 0) {
         set_err(err, errcap, "cannot flush the repacketized clip");
         rc = -1;

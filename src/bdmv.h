@@ -31,6 +31,8 @@ typedef struct {
     uint8_t  entry_type;
     uint8_t  coding_type;
     uint8_t  is_secondary;
+    uint8_t  frame_rate;    /* video: 1 23.976, 2 24, 3 25, 4 29.97, 6 50,
+                               7 59.94; 0 when not known */
     BdmvStreamCategory category;
     char     language[4];
 } BdmvStream;
@@ -113,6 +115,7 @@ typedef struct {
     BdmvClipPair *clips;
     size_t   nclips;
     size_t  *plane_count_offsets;   /* absolute MPLS offsets of the fields */
+    size_t  *plane_count_items;     /* play item of each of those fields */
     size_t   nplane_count_offsets;
     size_t   stn_ss_offset;
     size_t   subpath_ext_offset;
@@ -125,6 +128,8 @@ typedef struct Bdmv Bdmv;
  * a fatal error. */
 Bdmv *bdmv_open(Udf *udf);
 void bdmv_close(Bdmv *b);
+/* Read every cached file entry again after udf_make_room. */
+void bdmv_reload_nodes(Bdmv *b);
 
 size_t bdmv_playlist_count(const Bdmv *b);
 /* True only when all playlist references are represented by this model. */

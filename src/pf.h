@@ -99,6 +99,12 @@ void pf_reader_free(PfReader *r);
 
 /* ── RBSP / EBSP emulation-prevention conversion ───────────────────── */
 /* Returned buffers are malloc'd; caller frees. */
+/* 1 when a person can answer a question on the console. */
+int pf_can_ask(void);
+
+/* Frame rate of an SPS as a Blu-ray code (1 23.976, 2 24, 3 25, 4 29.97,
+ * 6 50, 7 59.94), or 0 when it has none of these. */
+int pf_sps_frame_rate(const uint8_t *nal, size_t len);
 uint8_t *ebsp_to_rbsp(const uint8_t *e, size_t n, size_t *out_len);
 uint8_t *rbsp_to_ebsp(const uint8_t *r, size_t n, size_t *out_len);
 
@@ -114,6 +120,23 @@ typedef struct {
 long find_ofmd(const uint8_t *p, size_t n);
 int  ofmd_fields(const uint8_t *o, size_t n, OfmdFields *f);
 void ofmd_set_pts(uint8_t *o, uint64_t pts);
+
+/* Depth bytes gathered from consecutive OFMD messages.  Every plane holds
+ * exactly 'frames' bytes: frames a message does not define are 0x80, so planes
+ * stay aligned when the plane count changes between clips. */
+typedef struct {
+    uint8_t **bufs;
+    size_t   *caps;
+    size_t    frames;
+    int       np;
+    int       frame_rate;   /* of the first message, -1 before it */
+    long long msgs;
+} PlaneData;
+
+void pf_planes_init(PlaneData *pd);
+/* Append one message.  Returns 0 when the message is not usable. */
+int  pf_planes_append(PlaneData *pd, const uint8_t *ofmd, size_t n);
+void pf_planes_free(PlaneData *pd);
 
 /* Human-readable OFMD frame rate: "23.976 (1)", "25 (3)", "-" when unknown.
  * The numeric code stays the stored form used by OFS and plane JSON. */
@@ -297,6 +320,13 @@ void pf_ensure_parent_dir(const char *path);
 void pf_join_path(char *dst, size_t cap, const char *dir, const char *name);
 /* Non-zero when the path names an existing directory. */
 int  pf_is_dir(const char *path);
+int  pf_same_file(const char *a, const char *b);
+
+/* Output file that replaces its target only once it is complete.  The data
+ * goes to a temporary file next to the target; commit checks every write and
+ * renames it.  An exit before the commit removes the temporary file. */
+FILE *pf_output_open(const char *path);
+void  pf_output_commit(void);
 /* Non-zero when the path ends with the given extension. */
 int  pf_path_has_ext(const char *path, const char *ext);
 
