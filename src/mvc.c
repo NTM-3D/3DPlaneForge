@@ -194,11 +194,215 @@ uint8_t src_next(PlaneSource *s)
     return 0x80;
 }
 
+/* ── slice headers ─────────────────────────────────────────────────── */
+typedef struct { const uint8_t *p; size_t bits; } BitReader;
+
+static int br_bit(BitReader *b)
+{
+    int v = (b->p[b->bits >> 3] >> (7 - (b->bits & 7))) & 1;
+    b->bits++;
+    return v;
+}
+
+static uint32_t br_ue(BitReader *b, size_t maxbits)
+{
+    int z = 0;
+    while (z < 32 && b->bits < maxbits && !br_bit(b))
+        z++;
+    uint32_t v = (z >= 32) ? 0u : ((1u << z) - 1u);
+    for (int i = 0; i < z && b->bits < maxbits; i++)
+        v += (uint32_t)br_bit(b) << (z - 1 - i);
+    return v;
+}
+
+/* Read first_mb_in_slice of a VCL slice NAL.  Returns 0 on success. */
+static int vcl_first_mb(const uint8_t *nal, size_t len, uint32_t *out)
+{
+    /* Type 20 has three more header bytes before the slice header. */
+    size_t hdr = len && (nal[0] & 0x1f) == NAL_TYPE20 ? 4 : 1;
+    if (len <= hdr)
+        return -1;
+    size_t n = len - hdr, rlen = 0;
+    uint8_t *rb = ebsp_to_rbsp(nal + hdr, n < 16 ? n : 16, &rlen);
+    if (rlen == 0) { free(rb); return -1; }
+    BitReader b = { rb, 0 };
+    *out = br_ue(&b, rlen * 8);
+    free(rb);
+    return 0;
+}
+
+/* ── repeated messages ─────────────────────────────────────────────── */
+/* The last plane message of the current access unit. */
+typedef struct {
+    uint8_t *ofmd;
+    size_t   size;
+} LastMessage;
+
+enum { MSG_NONE, MSG_NEW, MSG_REPEAT };
+
+/* Many discs carry each message twice.  The copy describes the same frames.
+ * Every NAL must be passed in, as slices and delimiters end the search. */
+static int message_kind(LastMessage *last, const uint8_t *nal, size_t len)
+{
+    int type = len ? nal[0] & 0x1f : -1;
+    if (type == NAL_TYPE24 || type == NAL_TYPE_AUD || pf_is_video_slice(type)) {
+        free(last->ofmd);
+        last->ofmd = NULL;
+        return MSG_NONE;
+    }
+    if (type != NAL_SEI || len <= 1)
+        return MSG_NONE;
+    size_t rlen = 0;
+    uint8_t *rbsp = ebsp_to_rbsp(nal + 1, len - 1, &rlen);
+    long idx = find_ofmd(rbsp, rlen);
+    OfmdFields f;
+    int kind = MSG_NONE;
+    if (idx >= 0 && ofmd_fields(rbsp + idx, rlen - (size_t)idx, &f) == 0) {
+        size_t size = OFMD_HDR + (size_t)f.planes * (size_t)f.frames;
+        kind = MSG_NEW;
+        if (size <= rlen - (size_t)idx) {
+            if (last->ofmd && last->size == size &&
+                ofmd_same_message(last->ofmd, rbsp + idx, size))
+                kind = MSG_REPEAT;
+            free(last->ofmd);
+            last->ofmd = (uint8_t *)malloc(size);
+            if (!last->ofmd) pf_fatal("out of memory");
+            memcpy(last->ofmd, rbsp + idx, size);
+            last->size = size;
+        }
+    }
+    free(rbsp);
+    return kind;
+}
+
+/* ── GOPs without OFMD ─────────────────────────────────────────────── */
+typedef struct {
+    long long nal;          /* its first slice                         */
+    long long dep_nal;      /* first type 20 slice, or -1              */
+    int       idr;
+} Picture;
+
+typedef struct {
+    Picture *v;
+    size_t   n, cap;
+} PictureList;
+
+/* Where one OFMD message sits.  The picture is known once the next slice
+ * arrives; `pic` counts base pictures and `dep_pic` second-view pictures. */
+typedef struct {
+    long long pic, dep_pic;
+    int       frames;       /* 0 when the message is not usable        */
+    int       before_dep;   /* the next slice belongs to the 2nd view  */
+} MessagePos;
+
+typedef struct {
+    PictureList base, dep;
+    MessagePos *msg;
+    size_t      nmsg, msgcap, resolved;
+} GopMap;
+
+static void add_picture(PictureList *l, long long nal, int idr)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4096;
+        l->v = (Picture *)realloc(l->v, l->cap * sizeof(*l->v));
+        if (!l->v) pf_fatal("out of memory");
+    }
+    l->v[l->n++] = (Picture){ nal, -1, idr };
+}
+
+static void map_message(GopMap *m, int frames)
+{
+    if (m->nmsg == m->msgcap) {
+        m->msgcap = m->msgcap ? m->msgcap * 2 : 256;
+        m->msg = (MessagePos *)realloc(m->msg, m->msgcap * sizeof(*m->msg));
+        if (!m->msg) pf_fatal("out of memory");
+    }
+    m->msg[m->nmsg++] = (MessagePos){ 0, 0, frames, 0 };
+}
+
+static void map_slice(GopMap *m, long long index, const uint8_t *nal, size_t len)
+{
+    int type = nal[0] & 0x1f;
+    int dep = type == NAL_TYPE20;
+    uint32_t first_mb = 0;
+    if (!dep && type != NAL_SLICE && type != NAL_IDR)
+        return;
+    if (vcl_first_mb(nal, len, &first_mb) != 0)
+        return;
+    if (first_mb == 0) {
+        /* Bit 6 of the first extension byte is non_idr_flag. */
+        int idr = dep ? !(nal[1] & 0x40) : type == NAL_IDR;
+        add_picture(dep ? &m->dep : &m->base, index, idr);
+    }
+    if (dep && m->base.n && m->base.v[m->base.n - 1].dep_nal < 0)
+        m->base.v[m->base.n - 1].dep_nal = index;
+    for (; m->resolved < m->nmsg; m->resolved++) {
+        MessagePos *p = &m->msg[m->resolved];
+        p->pic = m->base.n ? (long long)m->base.n - 1 : 0;
+        p->dep_pic = m->dep.n ? (long long)m->dep.n - 1 : 0;
+        p->before_dep = dep;
+    }
+}
+
+static void add_gap(ScanResult *out, long long nal, int frames)
+{
+    if (out->ngaps % 256 == 0) {
+        out->gaps = (OfmdGap *)realloc(out->gaps,
+                        ((size_t)out->ngaps + 256) * sizeof(*out->gaps));
+        if (!out->gaps) pf_fatal("out of memory");
+    }
+    out->gaps[out->ngaps++] = (OfmdGap){ nal, frames };
+    out->gap_frames += frames;
+}
+
+/* Find the frames from an IDR picture on that no message covers.  A stream
+ * that holds both views is counted by its base pictures only. */
+static void find_gaps(const GopMap *m, ScanResult *out)
+{
+    int both = m->base.n > 0;
+    const PictureList *l = both ? &m->base : &m->dep;
+    if (m->resolved == 0 || out->frame_rate < 1)
+        return;
+    int before_dep = both && m->msg[0].before_dep;
+
+    size_t covered = 0;
+    for (size_t i = 0; i <= m->resolved; i++) {
+        size_t next = l->n;
+        if (i < m->resolved)
+            next = (size_t)(both ? m->msg[i].pic : m->msg[i].dep_pic);
+        size_t p = covered;
+        while (p < next && !l->v[p].idr)
+            p++;
+        while (p < next) {
+            size_t n = next - p < MAX_OFFSET ? next - p : MAX_OFFSET;
+            const Picture *pic = &l->v[p];
+            add_gap(out, before_dep && pic->dep_nal >= 0 ? pic->dep_nal : pic->nal,
+                    (int)n);
+            p += n;
+        }
+        if (i == m->resolved)
+            break;
+        /* The length of an unusable message is unknown: leave its GOP. */
+        size_t end = next + (size_t)m->msg[i].frames;
+        if (m->msg[i].frames == 0) {
+            end = next + 1;
+            while (end < l->n && !l->v[end].idr)
+                end++;
+        }
+        if (end > covered)
+            covered = end;
+    }
+}
+
 /* ── scan ──────────────────────────────────────────────────────────── */
 void scan_result_free(ScanResult *r)
 {
     free(r->ps);
     r->ps = NULL;
+    free(r->gaps);
+    r->gaps = NULL;
+    r->ngaps = 0;
 }
 
 void pf_scan_note_nal(ScanResult *out, const uint8_t *nal, size_t nal_len)
@@ -220,6 +424,8 @@ void pf_scan_note_nal(ScanResult *out, const uint8_t *nal, size_t nal_len)
     uint8_t *rbsp = ebsp_to_rbsp(nal + 1, nal_len - 1, &rlen);
     long idx = find_ofmd(rbsp, rlen);
     if (idx >= 0) {
+        if (!out->has_ofmd)
+            out->ofmd_hdr = nal[0];
         out->has_ofmd = 1;
         out->ofmd_messages++;
         OfmdFields f;
@@ -285,11 +491,31 @@ int pf_scan(const char *path, ScanResult *out)
     pf_reader_init(&r, fp);
     PfProgress pr;
     pf_progress_start(&pr, "Analyzing", pf_file_size(path));
+    GopMap map;
+    memset(&map, 0, sizeof(map));
+    LastMessage last = {0};
     int ret;
     while ((ret = pf_reader_next(&r)) == PF_NAL) {
         pf_progress_tick(&pr, r.bytes_read);
+        if (message_kind(&last, r.nal, r.nal_len) == MSG_REPEAT) {
+            out->nal_counts[NAL_SEI]++;
+            out->nal_total++;
+            out->ofmd_messages++;
+            continue;
+        }
+        long long index = out->nal_total;
+        long long messages = out->ofmd_messages, frames = out->total_frames;
         pf_scan_note_nal(out, r.nal, r.nal_len);
+        if (out->ofmd_messages > messages)
+            map_message(&map, (int)(out->total_frames - frames));
+        else if (r.nal_len)
+            map_slice(&map, index, r.nal, r.nal_len);
     }
+    free(last.ofmd);
+    find_gaps(&map, out);
+    free(map.base.v);
+    free(map.dep.v);
+    free(map.msg);
 
     pf_progress_end(&pr);
     pf_reader_free(&r);
@@ -393,76 +619,6 @@ static uint8_t *modified_sei_nal(const uint8_t *payload, size_t plen,
     return out;
 }
 
-/* ── existing-OFMD writer ──────────────────────────────────────────── */
-static int write_existing(const char *in_path, FILE *out,
-                          PlaneSource **sources, WriteStats *st)
-{
-    FILE *fp = fopen(in_path, "rb");
-    if (!fp) pf_fatal("cannot open '%s'", in_path);
-    PfReader r;
-    pf_reader_init(&r, fp);
-
-    uint8_t *last_ofmd = NULL;
-    size_t last_len = 0;
-    int seen_gop = 0;
-
-    PfProgress pr;
-    pf_progress_start(&pr, "Writing", pf_file_size(in_path));
-
-    int ret;
-    while ((ret = pf_reader_next(&r)) == PF_NAL) {
-        if (r.gap_len)
-            fwrite(r.gap, 1, r.gap_len, out);
-
-        int nt = r.nal_type;
-        if (nt == NAL_IDR) {
-            if (!seen_gop && last_ofmd) {
-                fwrite(START4_BYTES, 1, 4, out);
-                fwrite(last_ofmd, 1, last_len, out);
-                st->injected_gops++;
-            }
-            seen_gop = 0;
-            fwrite(r.sc, 1, r.sc_len, out);
-            fwrite(r.nal, 1, r.nal_len, out);
-        } else if (nt == NAL_SEI) {
-            size_t nl = 0;
-            uint8_t *nn = modified_sei_nal(r.nal, r.nal_len, sources, st, &nl);
-
-            int had = 0;
-            if (r.nal_len > 0) {
-                size_t hl = 0;
-                uint8_t *rb = ebsp_to_rbsp(r.nal + 1, r.nal_len - 1, &hl);
-                had = find_ofmd(rb, hl) >= 0;
-                free(rb);
-            }
-            if (had) {
-                free(last_ofmd);
-                const uint8_t *keep = nn ? nn : r.nal;
-                size_t klen = nn ? nl : r.nal_len;
-                last_ofmd = (uint8_t *)malloc(klen);
-                memcpy(last_ofmd, keep, klen);
-                last_len = klen;
-                seen_gop = 1;
-            }
-            fwrite(r.sc, 1, r.sc_len, out);
-            if (nn) { fwrite(nn, 1, nl, out); free(nn); }
-            else    { fwrite(r.nal, 1, r.nal_len, out); }
-        } else {
-            fwrite(r.sc, 1, r.sc_len, out);
-            fwrite(r.nal, 1, r.nal_len, out);
-        }
-        pf_progress_tick(&pr, r.bytes_read);
-    }
-    if (ret == PF_TAIL && r.gap_len)
-        fwrite(r.gap, 1, r.gap_len, out);
-
-    pf_progress_end(&pr);
-    free(last_ofmd);
-    pf_reader_free(&r);
-    fclose(fp);
-    return 0;
-}
-
 /* ── base-view GOP parsing ─────────────────────────────────────────── */
 /*
  * A picture may be spread over several slice NAL units, so counting slice
@@ -471,38 +627,6 @@ static int write_existing(const char *in_path, FILE *out,
  * first_mb_in_slice == 0 (the first ue(v) of a VCL slice header).
  * IDR pictures are those whose first slice has nal_unit_type 5.
  */
-typedef struct { const uint8_t *p; size_t bits; } BitReader;
-
-static int br_bit(BitReader *b)
-{
-    int v = (b->p[b->bits >> 3] >> (7 - (b->bits & 7))) & 1;
-    b->bits++;
-    return v;
-}
-
-static uint32_t br_ue(BitReader *b, size_t maxbits)
-{
-    int z = 0;
-    while (z < 32 && b->bits < maxbits && !br_bit(b))
-        z++;
-    uint32_t v = (z >= 32) ? 0u : ((1u << z) - 1u);
-    for (int i = 0; i < z && b->bits < maxbits; i++)
-        v += (uint32_t)br_bit(b) << (z - 1 - i);
-    return v;
-}
-
-/* Return first_mb_in_slice of a VCL slice NAL, or -1 on failure. */
-static int vcl_first_mb(const PfReader *r, uint32_t *out)
-{
-    size_t rlen = 0;
-    uint8_t *rb = ebsp_to_rbsp(r->nal + 1, r->nal_len - 1, &rlen);
-    if (rlen == 0) { free(rb); return -1; }
-    BitReader b = { rb, 0 };
-    *out = br_ue(&b, rlen * 8);
-    free(rb);
-    return 0;
-}
-
 static long long *parse_gops(const char *path, int *out_ngops)
 {
     FILE *fp = fopen(path, "rb");
@@ -512,7 +636,7 @@ static long long *parse_gops(const char *path, int *out_ngops)
 
     long long frame_idx = 0;
     long long *idr = NULL;
-    int nidr = 0, cap = 0;
+    int nidr = 0, cap = 0, found = 0;
 
     PfProgress pr;
     pf_progress_start(&pr, "Scanning base view", pf_file_size(path));
@@ -522,15 +646,18 @@ static long long *parse_gops(const char *path, int *out_ngops)
         if (nt != NAL_SLICE && nt != NAL_IDR)
             continue;
         uint32_t first_mb = 0;
-        if (vcl_first_mb(&r, &first_mb) != 0 || first_mb != 0)
+        if (vcl_first_mb(r.nal, r.nal_len, &first_mb) != 0 || first_mb != 0)
             continue;               /* not the first slice of a picture */
-        if (nt == NAL_IDR) {
+        /* A video cut out of a longer one may start without an IDR picture;
+         * those frames still need planes, or all later ones would shift. */
+        if (nt == NAL_IDR || frame_idx == 0) {
             if (nidr == cap) {
                 cap = cap ? cap * 2 : 256;
                 idr = (long long *)realloc(idr, sizeof(long long) * cap);
                 if (!idr) pf_fatal("out of memory");
             }
             idr[nidr++] = frame_idx;
+            found |= nt == NAL_IDR;
         }
         frame_idx++;
         pf_progress_tick(&pr, r.bytes_read);
@@ -539,7 +666,7 @@ static long long *parse_gops(const char *path, int *out_ngops)
     pf_reader_free(&r);
     fclose(fp);
 
-    if (nidr == 0)
+    if (!found)
         pf_fatal("no IDR frames found in base view '%s'", path);
 
     long long *gops = (long long *)malloc(sizeof(long long) * nidr);
@@ -614,8 +741,7 @@ static int base_view_rate(const char *path)
 
 /* Build the OFMD SEI NAL for one GOP and write it to the output stream. */
 static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
-                            long long gl, int rate, int sei_hdr_byte,
-                            WriteStats *st)
+                            long long gl, int rate, int sei_hdr_byte)
 {
     size_t body = (size_t)n_planes_new * (size_t)gl;
     uint8_t *pd = (uint8_t *)malloc(body);
@@ -636,7 +762,69 @@ static void inject_ofmd_sei(FILE *out, PlaneSource **sources, int n_planes_new,
     fwrite(START4_BYTES, 1, 4, out);
     fwrite(sei, 1, seilen, out);
     free(sei);
-    st->messages_modified++;
+}
+
+/* ── existing-OFMD writer ──────────────────────────────────────────── */
+/* Patch every message and build new ones for the GOPs that have none. */
+static int write_existing(const char *in_path, FILE *out,
+                          PlaneSource **sources, WriteStats *st,
+                          const ScanResult *sr)
+{
+    FILE *fp = fopen(in_path, "rb");
+    if (!fp) pf_fatal("cannot open '%s'", in_path);
+    PfReader r;
+    pf_reader_init(&r, fp);
+
+    int planes = sr->planes;
+    PlaneSource *gap_sources[MAX_PLANES];
+    for (int p = 0; p < MAX_PLANES; p++) {
+        gap_sources[p] = sources[p] && !sources[p]->skip_gaps ? sources[p] : NULL;
+        if (sources[p] && p >= planes)
+            planes = p + 1;
+    }
+
+    LastMessage last = {0};
+    PlaneSource before[MAX_PLANES];     /* the sources ahead of a message */
+
+    PfProgress pr;
+    pf_progress_start(&pr, "Writing", pf_file_size(in_path));
+
+    int ret, gap = 0;
+    for (long long index = 0; (ret = pf_reader_next(&r)) == PF_NAL; index++) {
+        if (r.gap_len)
+            fwrite(r.gap, 1, r.gap_len, out);
+
+        if (gap < sr->ngaps && sr->gaps[gap].nal == index) {
+            inject_ofmd_sei(out, gap_sources, planes, sr->gaps[gap].frames,
+                            sr->frame_rate, sr->ofmd_hdr);
+            st->injected_gops++;
+            gap++;
+        }
+
+        /* A copy gets the same depths as the message it repeats. */
+        int kind = message_kind(&last, r.nal, r.nal_len);
+        for (int p = 0; kind != MSG_NONE && p < MAX_PLANES; p++) {
+            if (sources[p] && kind == MSG_NEW)
+                before[p] = *sources[p];
+            else if (sources[p])
+                *sources[p] = before[p];
+        }
+
+        size_t nl = 0;
+        uint8_t *nn = modified_sei_nal(r.nal, r.nal_len, sources, st, &nl);
+        fwrite(r.sc, 1, r.sc_len, out);
+        if (nn) { fwrite(nn, 1, nl, out); free(nn); }
+        else    { fwrite(r.nal, 1, r.nal_len, out); }
+        pf_progress_tick(&pr, r.bytes_read);
+    }
+    if (ret == PF_TAIL && r.gap_len)
+        fwrite(r.gap, 1, r.gap_len, out);
+
+    pf_progress_end(&pr);
+    free(last.ofmd);
+    pf_reader_free(&r);
+    fclose(fp);
+    return 0;
 }
 
 /* Insert the OFMD SEI before the first slice of each GOP-start access unit. */
@@ -685,7 +873,8 @@ static int write_new(const char *in_path, FILE *out, PlaneSource **sources,
             marker_idx++;
         } else if (pending_frames && pf_is_video_slice(r.nal_type)) {
             inject_ofmd_sei(out, sources, n_planes_new, pending_frames,
-                            rate, sei_hdr_byte, st);
+                            rate, sei_hdr_byte);
+            st->messages_modified++;
             pending_frames = 0;
         }
         fwrite(r.sc, 1, r.sc_len, out);
@@ -721,7 +910,7 @@ static int write_stream_impl(const char *in_path, const char *out_path,
 
     int rc = 0;
     if (sr->has_ofmd) {
-        rc = write_existing(in_path, fo, sources, st);
+        rc = write_existing(in_path, fo, sources, st, sr);
     } else {
         if (!base_view) {
             if (!pre) scan_result_free(&local);
@@ -869,9 +1058,13 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
     PfProgress pr;
     pf_progress_start(&pr, "Exporting", pf_file_size(in_path));
 
+    LastMessage last = {0};
     int ret;
     while ((ret = pf_reader_next(&r)) == PF_NAL) {
-        if (r.nal_type != NAL_SEI)
+        int kind = message_kind(&last, r.nal, r.nal_len);
+        if (kind == MSG_REPEAT)
+            pd.msgs++;
+        if (kind != MSG_NEW)
             continue;
         size_t rlen = 0;
         uint8_t *rbsp = ebsp_to_rbsp(r.nal + 1, r.nal_len - 1, &rlen);
@@ -887,6 +1080,7 @@ static void collect_stream_planes(const char *in_path, PlaneSet *out,
 
     if (pd.np == 0)
         pf_fatal("no 3D planes found in '%s'", in_path);
+    free(last.ofmd);
 
     if (have_plane && (only_plane < 0 || only_plane >= pd.np))
         pf_fatal("plane %d is not present (input has %d plane(s))", only_plane, pd.np);
@@ -1136,7 +1330,7 @@ static int import_plane_set(const char *in_path, const char *out_path,
      * existing-OFMD mode, or the base-view frame count otherwise. */
     long long N;
     if (sr.has_ofmd) {
-        N = sr.total_frames;
+        N = sr.total_frames + sr.gap_frames;
     } else {
         if (!base_view)
             pf_fatal("no 3D planes found; provide the base video with -base-view");
@@ -1150,6 +1344,10 @@ static int import_plane_set(const char *in_path, const char *out_path,
         long long M = o->num_frames;
         if (M == N) {
             sources[id] = src_ofs(o->offsets, o->num_frames, 0);
+        } else if (sr.has_ofmd && M == sr.total_frames) {
+            /* Exported from a stream with these same GOPs missing. */
+            sources[id] = src_ofs(o->offsets, o->num_frames, 0);
+            sources[id]->skip_gaps = 1;
         } else {
             mismatch++;
             if (!have_override) {

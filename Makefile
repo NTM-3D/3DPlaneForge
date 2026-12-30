@@ -1,4 +1,4 @@
-VERSION := $(shell sed -n 's/^\#define PF_VER_MAJOR *//p' src/version.h).$(shell sed -n 's/^\#define PF_VER_MINOR *//p' src/version.h)
+VERSION := $(shell sed -n 's/^\#define PF_VER_MAJOR *//p' src/version.h).$(shell sed -n 's/^\#define PF_VER_MINOR *//p' src/version.h)$(shell sed -n 's/^\#define PF_VER_PATCH *\([1-9]\)/.\1/p' src/version.h)
 
 ifeq ($(OS),Windows_NT)
   BIN   := 3DPlaneForge_v$(VERSION).exe

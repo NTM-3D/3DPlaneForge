@@ -755,22 +755,6 @@ static void ofmd_duplicate_clear(OfmdDuplicate *state)
     memset(state, 0, sizeof(*state));
 }
 
-/* Some muxers keep a second copy of each message whose timestamp field is a
- * placeholder without the two marker bits. */
-static int ofmd_has_timestamp(const uint8_t *ofmd)
-{
-    return (ofmd[6] & 0x80) && (ofmd[8] & 0x80);
-}
-
-/* Same message, apart from a placeholder timestamp in one of the copies. */
-static int ofmd_same_message(const uint8_t *a, const uint8_t *b, size_t size)
-{
-    if (memcmp(a, b, 5) || memcmp(a + 10, b + 10, size - 10))
-        return 0;
-    return !memcmp(a + 5, b + 5, 5) ||
-           ofmd_has_timestamp(a) != ofmd_has_timestamp(b);
-}
-
 static int ofmd_duplicate_note(OfmdDuplicate *state, const M2tsNal *nal)
 {
     if (nal->nal_type == NAL_TYPE24 || nal->nal_type == 9 ||

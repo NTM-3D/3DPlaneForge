@@ -48,6 +48,22 @@ int ofmd_fields(const uint8_t *o, size_t n, OfmdFields *f)
     return 0;
 }
 
+/* Some muxers keep a second copy of each message whose timestamp field is a
+ * placeholder without the two marker bits. */
+static int ofmd_has_timestamp(const uint8_t *ofmd)
+{
+    return (ofmd[6] & 0x80) && (ofmd[8] & 0x80);
+}
+
+/* Same message, apart from a placeholder timestamp in one of the copies. */
+int ofmd_same_message(const uint8_t *a, const uint8_t *b, size_t size)
+{
+    if (memcmp(a, b, 5) || memcmp(a + 10, b + 10, size - 10))
+        return 0;
+    return !memcmp(a + 5, b + 5, 5) ||
+           ofmd_has_timestamp(a) != ofmd_has_timestamp(b);
+}
+
 void ofmd_set_pts(uint8_t *o, uint64_t pts)
 {
     pts &= (UINT64_C(1) << 33) - 1;

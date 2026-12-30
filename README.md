@@ -20,13 +20,13 @@ or manually:
 
 ```
 windres src/version.rc -O coff -o src/version_rc.o
-gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.4.exe \
+gcc -O2 -std=c11 -Wall -Wextra -o 3DPlaneForge_v0.4.1.exe \
     src/annexb.c src/ofmd.c src/ofs.c src/mvc.c src/progress.c src/jval.c \
     src/pjson.c src/pfio.c src/udf.c src/bdmv.c src/m2ts.c src/tswrite.c \
     src/isofs.c src/main.c src/version_rc.o
 ```
 
-On Windows the result is `3DPlaneForge_v0.4.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
+On Windows the result is `3DPlaneForge_v0.4.1.exe`, carrying a `VERSIONINFO` resource from `src/version.rc`; on POSIX it is `3dplaneforge`. `build.bat` needs `gcc` and `windres` on `PATH` (for example from w64devkit or MinGW-w64), or the `CC` and `RC` environment variables pointing to them.
 
 The version is set only in `src/version.h`; the program, the Windows resource, the exe name and both build scripts read it from there.
 
@@ -431,6 +431,7 @@ A plane is written only when its frame count matches the MVC stream.
 * Plane JSON: the same fields as an OFS file, with the depth bytes replaced by run-length encoded segments and the GUID kept as 32 hex digits.
 * OFMD block: `"OFMD"` magic, frame-rate byte, plane and frame counts, then `planes * frames` depth bytes, wrapped in the nested SEI container used on Blu-ray. When the plane count grows, the nested and nesting SEI payload sizes are rewritten.
 * Base view: parsed access-unit by access-unit (the first slice of each picture has `first_mb_in_slice == 0`), so both single-slice and multi-slice encodings are supported. GOP boundaries are the IDR pictures; each GOP becomes one OFMD message, split if it exceeds the 127-frame OFMD limit.
+* Raw streams that already have planes: every message is changed where it stands. A GOP without a message, whether the stream holds both views or only the second one, gets a new one of the right length; planes that are not being edited are left empty in it. An imported plane file may cover all frames, or only the frames that had messages. A second copy of a message in the same picture gets the same depths and is not counted as extra frames.
 
 ## Source layout
 

@@ -411,7 +411,7 @@ static int cmd_sweep(const Options *o)
     pf_scan(o->input, &sr);
     long long tf;
     if (sr.ofmd_messages > 0) {
-        tf = sr.total_frames;
+        tf = sr.total_frames + sr.gap_frames;
     } else {
         if (!o->base_view) {
             scan_result_free(&sr);

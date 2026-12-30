@@ -3,7 +3,9 @@ setlocal
 
 for /f "tokens=3" %%i in ('findstr /B /C:"#define PF_VER_MAJOR" src\version.h') do set "MAJOR=%%i"
 for /f "tokens=3" %%i in ('findstr /B /C:"#define PF_VER_MINOR" src\version.h') do set "MINOR=%%i"
+for /f "tokens=3" %%i in ('findstr /B /C:"#define PF_VER_PATCH" src\version.h') do set "PATCH=%%i"
 set "VER=%MAJOR%.%MINOR%"
+if not "%PATCH%"=="0" set "VER=%VER%.%PATCH%"
 
 if not defined CC set "CC=gcc"
 if not defined RC set "RC=windres"

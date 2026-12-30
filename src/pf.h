@@ -20,6 +20,7 @@
 #define NAL_IDR    5
 #define NAL_SEI    6
 #define NAL_TYPE_AUD 9
+#define NAL_TYPE20 20
 #define NAL_TYPE24 24
 
 static inline int pf_is_video_slice(int type)
@@ -119,6 +120,8 @@ typedef struct {
 /* Find "OFMD" magic; requires index > 0 and enough header bytes. */
 long find_ofmd(const uint8_t *p, size_t n);
 int  ofmd_fields(const uint8_t *o, size_t n, OfmdFields *f);
+/* 1 when two messages of `size` bytes, headers included, are copies. */
+int  ofmd_same_message(const uint8_t *a, const uint8_t *b, size_t size);
 void ofmd_set_pts(uint8_t *o, uint64_t pts);
 
 /* Depth bytes gathered from consecutive OFMD messages.  Every plane holds
@@ -171,6 +174,7 @@ typedef struct {
     /* OFS data */
     const uint8_t *data;
     size_t len, pos;
+    int skip_gaps;          /* data has no frames for GOPs without OFMD */
 } PlaneSource;
 
 PlaneSource *src_static(int depth);            /* depth -127..127         */
@@ -189,6 +193,13 @@ typedef struct {
     int  last;
 } PlaneStat;
 
+/* A plane message that is missing: it belongs in front of NAL number `nal`
+ * and covers `frames` frames. */
+typedef struct {
+    long long nal;
+    int       frames;
+} OfmdGap;
+
 typedef struct {
     int          has_ofmd;
     long long    ofmd_messages;
@@ -199,6 +210,11 @@ typedef struct {
     long long    nal_counts[32];
     long long    nal_total;
     int          first_sei_hdr;   /* -1 if none                       */
+    /* GOPs without a plane message, filled in by pf_scan only. */
+    OfmdGap     *gaps;            /* [ngaps], in stream order         */
+    int          ngaps;
+    long long    gap_frames;      /* sum of their frames              */
+    int          ofmd_hdr;        /* NAL header byte of the messages  */
 } ScanResult;
 
 void scan_result_free(ScanResult *r);
